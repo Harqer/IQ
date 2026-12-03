@@ -52,6 +52,8 @@ def next_logits(model, ids, modules, device, capacity):
     last = (x + residual).gather(1, at.expand(1, 1, x.shape[-1]))
     logits = model.lm_head(model.backbone.norm_f(last))[0,0].float()
     sync()
+    if logits.device.type != "tpu":
+        raise RuntimeError("LM head output is not on TPU")
     logits = logits.cpu()
     if logits.numel() != 128256 or not torch.isfinite(logits).all().item():
         raise RuntimeError("Invalid vocabulary logits")
@@ -107,7 +109,7 @@ def main():
     if a.checkpoint and a.calibrate:
         p.error("Select checkpoint inference or fresh calibration, not both")
     a.output.mkdir(parents=True,exist_ok=False)
-    report = {"status":"RUNNING","native_cuda_parity_verified":False,
+    report = {"status":"RUNNING","backend":"torch_tpu","native_cuda_parity_verified":False,
               "semantic_quality_verified":False,"global_optimality_verified":False}
     def write():
         (a.output/"inference_report.json").write_text(json.dumps(report,indent=2))

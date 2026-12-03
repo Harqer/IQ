@@ -15,12 +15,11 @@ from pathlib import Path
 import sys
 import time
 
-os.environ["PJRT_DEVICE"] = "TPU"
 import torch
 from torch import nn
 from torch.nn import functional as F
-import torch_xla
-import torch_xla.runtime as xr
+import torch_tpu
+import importlib.metadata as metadata
 from huggingface_hub import hf_hub_download
 from transformers import AutoTokenizer
 from datasets import load_dataset
@@ -51,17 +50,23 @@ CANDIDATES = {
 }
 
 def sync():
-    torch_xla.sync()
+    torch.accelerator.synchronize()
 
 def get_device():
-    if xr.device_type() != "TPU":
-        raise RuntimeError("Actual TPU required; no CPU/GPU fallback")
-    device = torch_xla.device()
-    probe = torch.ones(2, 2, device=device) @ torch.ones(2, 2, device=device)
+    device = torch.device("tpu:0")
+    probe = torch.ones(2, 2, device=device, requires_grad=True)
+    result = probe @ probe
+    result.sum().backward()
     sync()
-    if probe.device.type != "xla" or probe.cpu().tolist() != [[2., 2.], [2., 2.]]:
-        raise RuntimeError("TPU execution probe failed")
-    print("TPU_ACTIVE", device, "devices", xr.global_runtime_device_count(), flush=True)
+    if result.device.type != "tpu" or probe.grad.device.type != "tpu":
+        raise RuntimeError("Real TPU required")
+    if result.detach().cpu().tolist() != [[2., 2.], [2., 2.]]:
+        raise RuntimeError("TPU forward probe failed")
+    if probe.grad.cpu().tolist() != [[4., 4.], [4., 4.]]:
+        raise RuntimeError("TPU backward probe failed")
+    print("TPU_ACTIVE", device, "torch", torch.__version__,
+          "torch_tpu", metadata.version("torch-tpu"),
+          "libtpu", metadata.version("libtpu"), flush=True)
     return device
 
 def reference():
@@ -81,6 +86,8 @@ def load_teacher(device):
     if cfg["d_model"] != 2048 or cfg["n_layer"] != 24 or cfg["vocab_size"] != 128256:
         raise RuntimeError("Unexpected original architecture")
     model.to(device)
+    if any(p.device.type != "tpu" for p in model.parameters()):
+        raise RuntimeError("Pretrained foundation contains off-TPU parameters")
     sync()
     return model.eval()
 
@@ -229,7 +236,7 @@ def main():
         raise ValueError("Use >=256 tokens, multiples of 128, nonempty splits")
     out = args.output
     out.mkdir(parents=True, exist_ok=False)
-    report = {"status": "RUNNING", "native_cuda_parity_verified": False,
+    report = {"status": "RUNNING", "backend": "torch_tpu", "native_cuda_parity_verified": False,
               "global_optimality_verified": False, "foundation": MODEL, "revision": REV,
               "tokenizer": TOKENIZER, "tokenizer_revision": TOKENIZER_REV,
               "candidates": CANDIDATES, "scores": {}, "settings": vars(args)}
