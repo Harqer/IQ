@@ -741,7 +741,10 @@ class _V4CompressedContextAttention(nn.Module):
             candidates = torch.cat((best_scores, scores), dim=1)
             candidate_indices = torch.cat((best_indices, indices), dim=1)
             keep = min(k, candidates.shape[1])
-            best_scores, selected = candidates.topk(keep, dim=1)
+            # Stable ties prefer earlier compressed entries, independent of cache
+            # capacity and chunking. Existing candidates precede newer entries.
+            selected = torch.argsort(candidates, dim=1, descending=True, stable=True)[:, :keep]
+            best_scores = candidates.gather(1, selected)
             best_indices = candidate_indices.gather(1, selected)
         return best_indices.masked_fill(~torch.isfinite(best_scores), -1)
 

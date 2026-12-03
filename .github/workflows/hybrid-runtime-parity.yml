@@ -4,6 +4,7 @@ on:
     branches: [experiment/iq-mixer-schedule-tpu]
     paths:
       - 'iq_model/mamba_hybrid_runtime.py'
+      - 'iq_model/attention/compressed.py'
       - 'tests/test_mamba_hybrid_runtime.py'
       - 'scripts/test_iq_mixer_inference_tpu.py'
       - '.github/workflows/hybrid-runtime-parity.yml'

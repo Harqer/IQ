@@ -15,17 +15,62 @@ from train_iq_mixer_schedule_tpu import (
 from iq_model.mamba_hybrid_runtime import MambaHybridLM,MIXER_LAYOUT,ATTENTION_LAYERS
 
 @torch.no_grad()
-def generate(model,tok,prompt,device,count):
+def load_hybrid(checkpoint=None):
+    capacity=256
+    state=None
+    if checkpoint:
+        ck=torch.load(checkpoint,map_location="cpu",weights_only=True)
+        expected={"foundation":MODEL,"revision":REV,"tokenizer":TOKENIZER,
+                  "tokenizer_revision":TOKENIZER_REV}
+        if any(ck.get(k)!=v for k,v in expected.items()):
+            raise ValueError("Checkpoint foundation/tokenizer mismatch")
+        if {int(n):kind for n,kind in ck["schedule"].items()}!=ATTENTION_LAYERS:
+            raise ValueError("Checkpoint architecture mismatch")
+        capacity=int(ck["sequence_length"])
+        if capacity<256:
+            raise ValueError("Checkpoint context too short")
+        state=ck["replacement_state_dicts"]
+    weights="fresh_untrained_mixers" if state is None else "loaded_replacement_weights"
+    device=get_device()
+    tok=AutoTokenizer.from_pretrained(TOKENIZER,revision=TOKENIZER_REV)
+    if len(tok)!=128256 or tok.convert_tokens_to_ids("<|eot_id|>")!=128009:
+        raise ValueError("Tokenizer mismatch")
+    foundation=load_foundation()
+    replacements={}
+    for n,k in ATTENTION_LAYERS.items():
+        m=mixer(k,capacity,123+n)
+        if state is not None:
+            m.load_state_dict(state[n] if n in state else state[str(n)],strict=True)
+        replacements[n]=m
+    model=MambaHybridLM(foundation,replacements,capacity).eval()
+    del foundation,replacements,state
+    model.to(device)
+    sync()
+    if any(p.device.type!="tpu" for p in model.parameters()):
+        raise RuntimeError("Model contains off-device parameters")
+    return model,tok,device,weights
+
+@torch.no_grad()
+def answer_question(model,tok,question,device,count=32,on_text=None):
+    """Use the base LM as a Q/A completion model, without hardcoded answers."""
+    prompt="Question: "+question.strip()+"\nAnswer:"
+    return generate(model,tok,prompt,device,count,verbose=False,
+                    on_text=on_text,stop_at_line=True)["text"].strip()
+
+@torch.no_grad()
+def generate(model,tok,prompt,device,count,*,verbose=True,on_text=None,stop_at_line=False):
     ids=tok.encode(prompt,add_special_tokens=True)
     if not ids or len(ids)+count>model.max_context:
         raise ValueError("Prompt plus generated tokens exceeds model context")
-    print("PROMPT",repr(prompt),"tokens",len(ids),flush=True)
+    if verbose:
+        print("PROMPT",repr(prompt),"tokens",len(ids),flush=True)
     start=time.monotonic()
     # Only real prompt tokens; no right padding or replay of the prompt at decode.
     logits,cache=model.prefill(torch.tensor([ids],device=device))
     sync()
     prefill_seconds=time.monotonic()-start
-    print("PREFILL_COMPLETE",round(prefill_seconds,3),flush=True)
+    if verbose:
+        print("PREFILL_COMPLETE",round(prefill_seconds,3),flush=True)
     if logits.device.type!="tpu" or not torch.isfinite(logits).all().item():
         raise RuntimeError("Invalid TPU logits after prefill")
     new=[]
@@ -33,13 +78,20 @@ def generate(model,tok,prompt,device,count):
     for i in range(count):
         token=int(logits[0,-1].argmax().item())
         new.append(token)
-        print("TOKEN",i+1,token,repr(tok.decode(new)),flush=True)
-        if token in (128001,128009) or i+1==count:
+        text=tok.decode(new,skip_special_tokens=True,clean_up_tokenization_spaces=False)
+        visible=text.lstrip()
+        if stop_at_line:
+            visible=visible.split("\n",1)[0]
+        if on_text is not None:
+            on_text(visible)
+        if verbose:
+            print("TOKEN",i+1,token,repr(text),flush=True)
+        if token in (128001,128009) or i+1==count or (stop_at_line and "\n" in text.lstrip()):
             break
         logits,cache=model.decode(torch.tensor([[token]],device=device),cache)
     sync()
     elapsed=time.monotonic()-start
-    return {"text":tok.decode(new,skip_special_tokens=True),"token_ids":new,
+    return {"text":visible if stop_at_line else text,"token_ids":new,
             "prefill_seconds":prefill_seconds,"decode_seconds":time.monotonic()-decode_start,
             "total_seconds":elapsed,"cached_tokens":cache.length,
             "layers":list(MIXER_LAYOUT)}
@@ -62,42 +114,8 @@ def main():
         (a.output/"inference_report.json").write_text(json.dumps(report,indent=2))
     write()
     try:
-        capacity=256
-        state=None
-        if a.checkpoint:
-            ck=torch.load(a.checkpoint,map_location="cpu",weights_only=True)
-            expected={"foundation":MODEL,"revision":REV,"tokenizer":TOKENIZER,
-                      "tokenizer_revision":TOKENIZER_REV}
-            if any(ck.get(k)!=v for k,v in expected.items()):
-                raise ValueError("Checkpoint foundation/tokenizer mismatch")
-            if {int(n):kind for n,kind in ck["schedule"].items()}!=ATTENTION_LAYERS:
-                raise ValueError("Checkpoint architecture mismatch")
-            capacity=int(ck["sequence_length"])
-            if capacity<256:
-                raise ValueError("Checkpoint context too short")
-            state=ck["replacement_state_dicts"]
-        report["weights"]="fresh_untrained_mixers" if state is None else "loaded_replacement_weights"
-        device=get_device()
-        tok=AutoTokenizer.from_pretrained(TOKENIZER,revision=TOKENIZER_REV)
-        if len(tok)!=128256 or tok.convert_tokens_to_ids("<|eot_id|>")!=128009:
-            raise ValueError("Tokenizer mismatch")
-        print("LOADING FOUNDATION",MODEL,flush=True)
-        foundation=load_foundation()
-        replacements={}
-        for n,k in ATTENTION_LAYERS.items():
-            m=mixer(k,capacity,123+n)
-            if state is not None:
-                m.load_state_dict(state[n] if n in state else state[str(n)],strict=True)
-            replacements[n]=m
-        # Replace the mixer modules at construction. Discard removed MIMO
-        # weights before transferring the actual hybrid model to the TPU.
-        model=MambaHybridLM(foundation,replacements,capacity).eval()
-        del foundation,replacements,state
-        print("TRANSFERRING HYBRID TO TPU",flush=True)
-        model.to(device)
-        sync()
-        if any(p.device.type!="tpu" for p in model.parameters()):
-            raise RuntimeError("Model contains off-device parameters")
+        model,tok,device,weights=load_hybrid(a.checkpoint)
+        report["weights"]=weights
         print("MODEL_READY",len(model.layers)," ".join(MIXER_LAYOUT),flush=True)
         # Layer hooks for one prefill only: no per-layer sync or tensor copy.
         calls=[]
