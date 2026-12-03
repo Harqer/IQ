@@ -1,0 +1,84 @@
+name: IQ Baseten cloud
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/iq-baseten-cloud.yml'
+      - 'deploy/baseten_iq/**'
+      - 'scripts/serve_iq_baseten.py'
+      - 'scripts/serve_iq_hf.py'
+      - 'tests/test_iq_baseten_cloud.py'
+  workflow_dispatch:
+    inputs:
+      operation:
+        type: choice
+        options:
+          - validate
+          - dry-run
+          - deploy
+        default: validate
+      cost_approval:
+        description: 'For deploy only: I_APPROVE_BILLABLE_H200'
+        type: string
+        required: false
+permissions:
+  contents: read
+concurrency:
+  group: iq-baseten-${{ github.ref }}
+  cancel-in-progress: false
+jobs:
+  cloud:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: CPU metadata and protocol tests (no model or GPU)
+        run: |
+          python -m pip install 'huggingface_hub>=1,<2' pyyaml
+          python -m compileall -q scripts/serve_iq_baseten.py scripts/serve_iq_hf.py
+          bash -n deploy/baseten_iq/start.sh scripts/hf_container_venv.sh scripts/install_model_runtime.sh
+          python -m unittest discover -s tests -p 'test_iq_baseten_cloud.py' -v
+          python -m unittest discover -s tests -p 'test_iq_hf_chat_protocol.py' -v
+      - name: Stage the reviewed Git source, never checkpoint weights
+        run: |
+          set -euo pipefail
+          stage="$RUNNER_TEMP/iq-baseten"
+          mkdir -p "$stage/packages/iq_runtime"
+          git archive HEAD iq_model iq_transfer iq_training iq_local iq_harness nif_sovereign scripts deploy/baseten_iq requirements-model.txt requirements-transfer.txt requirements-mamba3-constraints.txt | tar -x -C "$stage/packages/iq_runtime"
+          cp deploy/baseten_iq/config.yaml "$stage/config.yaml"
+          test -f "$stage/packages/iq_runtime/scripts/serve_iq_baseten.py"
+          test -f "$stage/packages/iq_runtime/deploy/baseten_iq/checkpoint.sha256"
+          if find "$stage" -type f \( -name '*.safetensors' -o -name '*.pt' -o -name '*.bin' \) | grep -q .; then
+            echo 'Unexpected weights in source archive' >&2; exit 1
+          fi
+      - name: Require explicit cost authorization
+        if: github.event_name == 'workflow_dispatch' && inputs.operation == 'deploy'
+        env:
+          APPROVAL: ${{ inputs.cost_approval }}
+        run: |
+          test "$APPROVAL" = 'I_APPROVE_BILLABLE_H200'
+      - name: Install official Baseten CLI on the cloud runner
+        if: github.event_name == 'workflow_dispatch' && inputs.operation != 'validate'
+        run: |
+          set -euo pipefail
+          release_url=$(curl -fsSL -o /dev/null -w '%{url_effective}' https://github.com/basetenlabs/baseten-cli/releases/latest)
+          version=${release_url##*/}
+          mkdir -p "$RUNNER_TEMP/baseten-bin"
+          curl -fsSL "https://github.com/basetenlabs/baseten-cli/releases/download/${version}/baseten_${version#v}_linux_amd64.tar.gz" | tar -xz -C "$RUNNER_TEMP/baseten-bin" baseten
+          echo "$RUNNER_TEMP/baseten-bin" >> "$GITHUB_PATH"
+      - name: Validate Baseten push without deployment
+        if: github.event_name == 'workflow_dispatch' && inputs.operation != 'validate'
+        env:
+          BASETEN_API_KEY: ${{ secrets.BASETEN_API_KEY }}
+        run: |
+          test -n "$BASETEN_API_KEY"
+          baseten model push --dir "$RUNNER_TEMP/iq-baseten" --dry-run --min-replica 0 --max-replica 1
+      - name: Create experimental deployment (manual, potentially billable)
+        if: github.event_name == 'workflow_dispatch' && inputs.operation == 'deploy' && inputs.cost_approval == 'I_APPROVE_BILLABLE_H200'
+        env:
+          BASETEN_API_KEY: ${{ secrets.BASETEN_API_KEY }}
+        run: |
+          # No automatic traffic, promotion, or extra replicas.
+          baseten model push --dir "$RUNNER_TEMP/iq-baseten" --min-replica 0 --max-replica 1

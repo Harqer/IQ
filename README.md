@@ -73,6 +73,10 @@ The useful ideas from the original NIF design are kept only where they have a de
 
 IQ does **not** claim that ordinary language-model reasoning requires quantum hardware.
 
+## Current cloud inference target
+
+The active H200 chat launcher uses the **Mocha 80-layer IQ checkpoint** with the pretrained **Mamba-3 MIMO 1.5B foundation and Llama 3.1 tokenizer** (128,256 IDs). GLM-5.3 is secondary capability-weight provenance, not the serving tokenizer or foundation. The older 235-layer architecture experiment and the 24-layer Phase 5e probe are separate targets. See [cloud-only Baseten configuration](deploy/baseten_iq/README.md) and [checkpoint quality audit](docs/IQ_INFERENCE_QUALITY_AUDIT.md). The current checkpoint remains experimental and failed its previous language-quality canary.
+
 ## Weight transfer
 
 `iq_transfer/` is the canonical donor-independent transfer package.
