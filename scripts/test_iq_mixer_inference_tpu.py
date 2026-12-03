@@ -76,7 +76,7 @@ def generate(model, tok, prompt, modules, device, capacity, count):
     return {"text":tok.decode(new,skip_special_tokens=True), "token_ids":new,
             "executed_layers":layers, "seconds":time.monotonic()-start}
 
-def probe(model,tok,modules,device,label,count):
+def probe(model,tok,modules,device,label,count,custom_prompt=None,skip_long=False):
     report = {}
     for name,prompt,expected in PROMPTS:
         print("INFERENCE", label, name, prompt, flush=True)
@@ -87,6 +87,16 @@ def probe(model,tok,modules,device,label,count):
                 expected == "4" and "four" in answer["text"].lower())
         report[name] = answer
         print("RESULT", label, name, repr(answer["text"]), flush=True)
+    if custom_prompt:
+        print("INFERENCE", label, "custom", custom_prompt, flush=True)
+        capacity = next((n for n in (32,64,128,256)
+                         if len(tok.encode(custom_prompt,add_special_tokens=True))+count <= n),None)
+        if capacity is None:
+            raise ValueError("Custom prompt and generation exceed 256 tokens")
+        report["custom"] = generate(model,tok,custom_prompt,modules,device,capacity,count)
+        print("RESULT", label, "custom", repr(report["custom"]["text"]), flush=True)
+    if skip_long:
+        return report
     # At 256 tokens both compressed history mechanisms have visible entries.
     # Check actual long-prefix logits, not only short-context local attention.
     prefix = tok.encode("The secret code is blue. " + "A quiet day passed. " * 100,
@@ -103,9 +113,14 @@ def main():
     p = argparse.ArgumentParser()
     p.add_argument("--output",type=Path,required=True)
     p.add_argument("--checkpoint",type=Path)
+    p.add_argument("--prompt",default="")
+    p.add_argument("--skip-baseline",action="store_true",help="Skip already completed baseline probes")
+    p.add_argument("--skip-long",action="store_true",help="Skip expensive long-context smoke")
     p.add_argument("--calibrate",action="store_true")
     p.add_argument("--max-new-tokens",type=int,default=3,choices=range(1,9))
     a = p.parse_args()
+    if a.checkpoint and not a.checkpoint.is_file():
+        p.error(f"Checkpoint must be an existing weights file, not a text prompt: {a.checkpoint!s}. Use --prompt for questions.")
     if a.checkpoint and a.calibrate:
         p.error("Select checkpoint inference or fresh calibration, not both")
     a.output.mkdir(parents=True,exist_ok=False)
@@ -115,15 +130,6 @@ def main():
         (a.output/"inference_report.json").write_text(json.dumps(report,indent=2))
     write()
     try:
-        device = get_device()
-        tok = AutoTokenizer.from_pretrained(TOKENIZER,revision=TOKENIZER_REV)
-        if len(tok)!=128256 or tok.convert_tokens_to_ids("<|eot_id|>")!=128009:
-            raise RuntimeError("Tokenizer contract failed")
-        print("LOADING REAL PRETRAINED MODEL",MODEL,REV,flush=True)
-        model = load_teacher(device)
-        print("MODEL_LOADED",len(model.backbone.layers),model.backbone.embedding.weight.device,flush=True)
-        report["baseline"] = probe(model,tok,{},device,"pretrained_mamba",a.max_new_tokens)
-        write()
         schedule = CANDIDATES["fourth_csa"]
         capacity = 256
         state = None
@@ -139,6 +145,18 @@ def main():
             if capacity < 256:
                 raise RuntimeError("Checkpoint context too short for HCA")
             state = ck["replacement_state_dicts"]
+        device = get_device()
+        tok = AutoTokenizer.from_pretrained(TOKENIZER,revision=TOKENIZER_REV)
+        if len(tok)!=128256 or tok.convert_tokens_to_ids("<|eot_id|>")!=128009:
+            raise RuntimeError("Tokenizer contract failed")
+        print("LOADING REAL PRETRAINED MODEL",MODEL,REV,flush=True)
+        model = load_teacher(device)
+        print("MODEL_LOADED",len(model.backbone.layers),model.backbone.embedding.weight.device,flush=True)
+        if not a.skip_baseline:
+            report["baseline"] = probe(model,tok,{},device,"pretrained_mamba",a.max_new_tokens,a.prompt,a.skip_long)
+            write()
+        else:
+            report["baseline_skipped"] = True
         modules = {}
         for n,k in schedule.items():
             m = mixer(k,capacity,123+n)
@@ -148,7 +166,7 @@ def main():
         sync()
         report["schedule"] = schedule
         label = "loaded_trained_overlay" if state is not None else "fresh_untrained_replacements"
-        report[label] = probe(model,tok,modules,device,label,a.max_new_tokens)
+        report[label] = probe(model,tok,modules,device,label,a.max_new_tokens,a.prompt,a.skip_long)
         write()
         if a.calibrate:
             del modules
@@ -164,7 +182,7 @@ def main():
                 m.load_state_dict(torch.load(path,map_location="cpu",weights_only=True),strict=True)
                 modules[n]=m.to(device).eval()
             sync()
-            report["calibrated_overlay"] = probe(model,tok,modules,device,"calibrated_overlay",a.max_new_tokens)
+            report["calibrated_overlay"] = probe(model,tok,modules,device,"calibrated_overlay",a.max_new_tokens,a.prompt,a.skip_long)
             torch.save({"foundation":MODEL,"revision":REV,"tokenizer":TOKENIZER,
                 "tokenizer_revision":TOKENIZER_REV,"schedule":schedule,"sequence_length":256,
                 "experimental":True,"native_cuda_parity_verified":False,
