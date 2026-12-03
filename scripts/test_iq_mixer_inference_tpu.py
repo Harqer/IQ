@@ -1,0 +1,179 @@
+#!/usr/bin/env python3
+"""Real TPU text-generation smoke for the 24-block IQ mixer replacement model.
+
+No GLM donor, emulation, toy tensors substituted for model inference, or CPU
+fallback. Fresh mixers are explicitly untrained. Optional calibration creates
+an experimental checkpoint; it is not a certified language-quality result.
+"""
+from __future__ import annotations
+import argparse
+import json
+import math
+from pathlib import Path
+from types import SimpleNamespace
+import time
+
+from train_iq_mixer_schedule_tpu import (
+    torch, F, AutoTokenizer, TOKENIZER, TOKENIZER_REV, MODEL, REV,
+    get_device, load_teacher, mixer, replacement, sync, tokens, train_one,
+    forward, CANDIDATES,
+)
+
+PROMPTS = [
+    ("capital", "The capital of France is", "Paris"),
+    ("arithmetic", "Two plus two equals", "4"),
+    ("continuation", "The sun rose over the mountains and", None),
+]
+
+@torch.no_grad()
+def next_logits(model, ids, modules, device, capacity):
+    if not ids or len(ids) > capacity:
+        raise ValueError("Prompt outside fixed TPU context")
+    # Right padding preserves prefix causality; use fixed shapes to limit
+    # recompilation. EOS padding is never included in selected logits.
+    padded = torch.tensor([ids + [128001] * (capacity-len(ids))],
+                          dtype=torch.long, device=device)
+    x = model.backbone.embedding(padded)
+    residual = None
+    executed = []
+    for n, block in enumerate(model.backbone.layers, 1):
+        residual = x if residual is None else x + residual
+        z = block.norm(residual)
+        if n in modules:
+            mixed = replacement(modules[n], z)
+            executed.append([n, modules[n].mode])
+        else:
+            mixed = block.mixer(z)
+            executed.append([n, "mimo"])
+        residual = residual + mixed
+        x = block.mlp(block.norm2(residual))
+        sync()
+    at = torch.tensor([[[len(ids)-1]]], dtype=torch.long, device=device)
+    last = (x + residual).gather(1, at.expand(1, 1, x.shape[-1]))
+    logits = model.lm_head(model.backbone.norm_f(last))[0,0].float()
+    sync()
+    logits = logits.cpu()
+    if logits.numel() != 128256 or not torch.isfinite(logits).all().item():
+        raise RuntimeError("Invalid vocabulary logits")
+    if len(executed) != 24:
+        raise RuntimeError("Layer execution incomplete")
+    return logits, executed
+
+def generate(model, tok, prompt, modules, device, capacity, count):
+    ids = tok.encode(prompt, add_special_tokens=True)
+    new = []
+    start = time.monotonic()
+    layers = None
+    for i in range(count):
+        logits, layers = next_logits(model, ids + new, modules, device, capacity)
+        token = int(logits.argmax())
+        new.append(token)
+        print("TOKEN", i+1, token, repr(tok.decode(new)), flush=True)
+        if token in (128001,128009):
+            break
+    return {"text":tok.decode(new,skip_special_tokens=True), "token_ids":new,
+            "executed_layers":layers, "seconds":time.monotonic()-start}
+
+def probe(model,tok,modules,device,label,count):
+    report = {}
+    for name,prompt,expected in PROMPTS:
+        print("INFERENCE", label, name, prompt, flush=True)
+        answer = generate(model,tok,prompt,modules,device,32,count)
+        answer["expected"] = expected
+        if expected is not None:
+            answer["passed"] = expected.lower() in answer["text"].lower() or (
+                expected == "4" and "four" in answer["text"].lower())
+        report[name] = answer
+        print("RESULT", label, name, repr(answer["text"]), flush=True)
+    # At 256 tokens both compressed history mechanisms have visible entries.
+    # Check actual long-prefix logits, not only short-context local attention.
+    prefix = tok.encode("The secret code is blue. " + "A quiet day passed. " * 100,
+                        add_special_tokens=True)[:200]
+    prefix += tok.encode(" The secret code is", add_special_tokens=False)
+    if len(prefix) < 128 or len(prefix) > 256:
+        raise RuntimeError("Long prefix did not exercise HCA compression")
+    long = generate(model,tok,tok.decode(prefix,skip_special_tokens=True),
+                    modules,device,256,1)
+    report["long_context_execution"] = long
+    return report
+
+def main():
+    p = argparse.ArgumentParser()
+    p.add_argument("--output",type=Path,required=True)
+    p.add_argument("--checkpoint",type=Path)
+    p.add_argument("--calibrate",action="store_true")
+    p.add_argument("--max-new-tokens",type=int,default=3,choices=range(1,9))
+    a = p.parse_args()
+    if a.checkpoint and a.calibrate:
+        p.error("Select checkpoint inference or fresh calibration, not both")
+    a.output.mkdir(parents=True,exist_ok=False)
+    report = {"status":"RUNNING","native_cuda_parity_verified":False,
+              "semantic_quality_verified":False,"global_optimality_verified":False}
+    def write():
+        (a.output/"inference_report.json").write_text(json.dumps(report,indent=2))
+    write()
+    try:
+        device = get_device()
+        tok = AutoTokenizer.from_pretrained(TOKENIZER,revision=TOKENIZER_REV)
+        if len(tok)!=128256 or tok.convert_tokens_to_ids("<|eot_id|>")!=128009:
+            raise RuntimeError("Tokenizer contract failed")
+        print("LOADING REAL PRETRAINED MODEL",MODEL,REV,flush=True)
+        model = load_teacher(device)
+        print("MODEL_LOADED",len(model.backbone.layers),model.backbone.embedding.weight.device,flush=True)
+        report["baseline"] = probe(model,tok,{},device,"pretrained_mamba",a.max_new_tokens)
+        write()
+        schedule = CANDIDATES["fourth_csa"]
+        capacity = 256
+        state = None
+        if a.checkpoint:
+            ck = torch.load(a.checkpoint,map_location="cpu",weights_only=True)
+            if any(ck.get(k)!=v for k,v in {"foundation":MODEL,"revision":REV,
+                    "tokenizer":TOKENIZER,"tokenizer_revision":TOKENIZER_REV}.items()):
+                raise RuntimeError("Wrong foundation/tokenizer checkpoint")
+            schedule = {int(n):kind for n,kind in ck["schedule"].items()}
+            if schedule not in CANDIDATES.values():
+                raise RuntimeError("Unknown replacement schedule")
+            capacity = int(ck["sequence_length"])
+            if capacity < 256:
+                raise RuntimeError("Checkpoint context too short for HCA")
+            state = ck["replacement_state_dicts"]
+        modules = {}
+        for n,k in schedule.items():
+            m = mixer(k,capacity,123+n)
+            if state is not None:
+                m.load_state_dict(state[n] if n in state else state[str(n)],strict=True)
+            modules[n] = m.to(device).eval()
+        sync()
+        report["schedule"] = schedule
+        label = "loaded_trained_overlay" if state is not None else "fresh_untrained_replacements"
+        report[label] = probe(model,tok,modules,device,label,a.max_new_tokens)
+        write()
+        if a.calibrate:
+            del modules
+            cfg = SimpleNamespace(length=256,seed=123,epochs=1,lr=3e-4)
+            captures = {n:[] for n in schedule}
+            for seq in tokens("train",tok,4,256):
+                forward(model,seq[:-1].unsqueeze(0).to(device),capture=captures)
+            modules = {}
+            for n,k in schedule.items():
+                path = a.output/f"layer-{n}-{k}.pt"
+                train_one(k,n,captures[n],cfg,device,path)
+                m = mixer(k,256,123+n)
+                m.load_state_dict(torch.load(path,map_location="cpu",weights_only=True),strict=True)
+                modules[n]=m.to(device).eval()
+            sync()
+            report["calibrated_overlay"] = probe(model,tok,modules,device,"calibrated_overlay",a.max_new_tokens)
+            torch.save({"foundation":MODEL,"revision":REV,"tokenizer":TOKENIZER,
+                "tokenizer_revision":TOKENIZER_REV,"schedule":schedule,"sequence_length":256,
+                "experimental":True,"native_cuda_parity_verified":False,
+                "replacement_state_dicts":{n:{k:v.detach().cpu() for k,v in m.state_dict().items()} for n,m in modules.items()}},
+                a.output/"smoke_calibrated.pt")
+        report["status"]="REAL_INFERENCE_EXECUTED_QUALITY_NOT_CERTIFIED"
+    except BaseException as e:
+        report.update(status="FAILED",error=repr(e))
+        raise
+    finally:
+        write()
+
+if __name__ == "__main__":
+    main()
