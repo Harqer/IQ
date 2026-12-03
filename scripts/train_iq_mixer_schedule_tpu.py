@@ -77,7 +77,7 @@ def reference():
     spec.loader.exec_module(mod)
     return mod
 
-def load_teacher(device):
+def load_foundation():
     path = Path(hf_hub_download(MODEL, "pytorch_model.bin", revision=REV))
     with path.open("rb") as f:
         if hashlib.file_digest(f, "sha256").hexdigest() != SHA:
@@ -85,7 +85,10 @@ def load_teacher(device):
     model, cfg = reference().load_cpu_checkpoint(path)
     if cfg["d_model"] != 2048 or cfg["n_layer"] != 24 or cfg["vocab_size"] != 128256:
         raise RuntimeError("Unexpected original architecture")
-    model.to(device)
+    return model.eval()
+
+def load_teacher(device):
+    model = load_foundation().to(device)
     if any(p.device.type != "tpu" for p in model.parameters()):
         raise RuntimeError("Pretrained foundation contains off-TPU parameters")
     sync()

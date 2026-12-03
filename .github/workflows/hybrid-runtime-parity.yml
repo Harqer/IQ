@@ -1,0 +1,23 @@
+name: hybrid-runtime-parity
+on:
+  push:
+    branches: [experiment/iq-mixer-schedule-tpu]
+    paths:
+      - 'iq_model/mamba_hybrid_runtime.py'
+      - 'tests/test_mamba_hybrid_runtime.py'
+      - 'scripts/test_iq_mixer_inference_tpu.py'
+      - '.github/workflows/hybrid-runtime-parity.yml'
+permissions:
+  contents: read
+jobs:
+  parity:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: pip install torch --index-url https://download.pytorch.org/whl/cpu
+      - run: python -m compileall -q iq_model scripts/test_iq_mixer_inference_tpu.py
+      - run: python -m unittest tests.test_mamba_hybrid_runtime
