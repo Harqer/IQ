@@ -411,10 +411,12 @@ class IQSession:
     def close(self): self.valid=False; self.states.clear(); self.mamba_steps.clear(); self.mamba_decode=None; self.attention_decode=None; self.parallel_prefill=None
 
     @torch.inference_mode()
-    def run(self,ids, *, check_finite=True):
+    def run(self,ids, *, check_finite=True, prefill_observer=None):
         if not self.valid: raise RuntimeError('cache invalidated; create a new session')
         if not ids or self.pos+len(ids)>self.capacity: raise ValueError('invalid input or cache capacity exceeded')
         if self.pos and len(ids)!=1: raise ValueError('decode accepts exactly one token after prefill')
+        if prefill_observer is not None and (self.pos or getattr(self.model,'packed_int8',False)):
+            raise ValueError('prefill observer requires a fresh dense session')
         vocab=self.model.vocab_size if hasattr(self.model,"vocab_size") else self.model.embedding.shape[0]
         width=self.model.hidden_size if hasattr(self.model,"hidden_size") else self.model.embedding.shape[1]
         if any(type(i) is not int or not 0<=i<vocab for i in ids): raise ValueError('invalid token ID')
@@ -426,6 +428,7 @@ class IQSession:
                 for b in self.model.blocks:
                     if self.trace: self.trace('layer.start',layer=b.i,pos=self.pos,tokens=len(ids))
                     state=self.states[b.i]
+                    if prefill_observer is not None: residual=x
                     if b.i not in self.attention_layers and self.pos and len(ids)==1 and not packed:
                         x=self.mamba_decode(b,x,state,self.mamba_steps[b.i],self.dtype)
                         if self.trace:
@@ -461,6 +464,7 @@ class IQSession:
                             else:
                                 y=prefill_recurrent(b.mixer,norm,state,self.parallel_prefill,self.prefill_tile_tokens,self.ssd_chunk_tokens)
                     x=residual_mlp(b,x+y.float(),self.dtype,packed)
+                    if prefill_observer is not None: prefill_observer(b,residual,x)
                     if self.trace:
                         if check_finite and not torch.isfinite(x).all().item(): raise FloatingPointError(f'nonfinite block {b.i}')
                         self.trace('layer.ok',layer=b.i,pos=self.pos,tokens=len(ids))

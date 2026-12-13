@@ -56,6 +56,14 @@ class AuthenticationStageTests(unittest.TestCase):
                 self.assertEqual(args[4]['boundary'], 'authentication')
                 begin.assert_called_once_with('auth'); finish.assert_called_once_with('auth')
                 login.assert_not_called()
+                # A restarted runtime with a populated native cache must not
+                # download or overwrite the existing directory.
+                local=ns['COMPILER_ROOT']/'existing.bin';local.write_bytes(b'local-cache')
+                store.reset_mock();events.reset_mock()
+                exec(compile(STAGE.read_bytes(),str(STAGE),'exec'),ns)
+                store.latest.assert_not_called();store.fetch.assert_not_called()
+                self.assertEqual(local.read_bytes(),b'local-cache')
+                events.assert_any_call('compiler.cache.local_reuse',key=key)
 
 
 if __name__ == '__main__':

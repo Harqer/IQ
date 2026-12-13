@@ -48,21 +48,28 @@ with stage('authentication'):
     if DURABLE is not None and SETTINGS.persist_compiler_cache and TARGET in ('tpu','cuda'):
         driver=subprocess.check_output(['nvidia-smi','--query-gpu=driver_version','--format=csv,noheader'],text=True).strip() if TARGET=='cuda' else None
         COMPILER_KEY=identity({'target':TARGET,'driver':driver,'compiler_env':{k:os.environ.get(k) for k in ('XLA_FLAGS','TORCH_TPU_DEFER_AND_FUSE','TORCH_TPU_ENABLE_DEBUG_CHECKS','TORCH_TPU_LAUNCH_BLOCKING','TORCHINDUCTOR_FORCE_DISABLE_CACHES')},'platform':platform.platform(),'python':sys.version,'env':hashlib.sha256((WORK/'environment-lock.txt').read_bytes()).hexdigest(),'revision':REV,'modules':MODULE_HASHES,'notebook':NOTEBOOK_EXECUTION_HASH,'policy':SETTINGS.inference_policy(TARGET),'allow_excess_precision':TPU_ALLOW_EXCESS_PRECISION if TARGET=='tpu' else None,'mode':SETTINGS.mode,'compile_training_ssd':SETTINGS.compile_training_ssd})
-        COMPILER_ROOT=ARTIFACTS/('native-compiler-'+COMPILER_KEY); COMPILER_ROOT.mkdir(exist_ok=True)
+        COMPILER_ROOT=ARTIFACTS/('native-compiler-'+COMPILER_KEY)
+        if COMPILER_ROOT.is_symlink(): raise RuntimeError('Native compiler cache root must not be a symlink')
+        COMPILER_ROOT.mkdir(exist_ok=True)
         if TARGET=='tpu':
             os.environ['TORCH_TPU_TIER2_COMPILATION_CACHE']='iq-'+COMPILER_KEY[:24]
             os.environ['TORCH_TPU_TIER3_COMPILATION_CACHE_ROOT']=str(COMPILER_ROOT)
         else: os.environ['TORCHINDUCTOR_CACHE_DIR']=str(COMPILER_ROOT)
         try:
             if 'torch_tpu' in sys.modules: raise RuntimeError('TPU already initialized; restart the runtime for compiler recovery')
-            cached=DURABLE.latest('compiler',COMPILER_KEY,SETTINGS.compiler_cache_max_mib*1024**2+16*1024**2)
-            if cached:
-                path=DURABLE.fetch(cached,ARTIFACTS/'compiler.download.bin')
-                if TARGET=='tpu':
-                    restored=restore_tree(path,COMPILER_ROOT,SETTINGS.compiler_cache_max_mib*1024**2)
-                    event('compiler.cache.restored',files=restored,key=COMPILER_KEY)
-                else: COMPILER_RESTORE=path
-            else: event('compiler.cache.miss',key=COMPILER_KEY)
+            if TARGET=='tpu' and any(COMPILER_ROOT.iterdir()):
+                # Native cache is content-addressed and validated by TorchTPU on use.
+                # Never overwrite a populated local cache with an older snapshot.
+                event('compiler.cache.local_reuse',key=COMPILER_KEY)
+            else:
+                cached=DURABLE.latest('compiler',COMPILER_KEY,SETTINGS.compiler_cache_max_mib*1024**2+16*1024**2)
+                if cached:
+                    path=DURABLE.fetch(cached,ARTIFACTS/'compiler.download.bin')
+                    if TARGET=='tpu':
+                        restored=restore_tree(path,COMPILER_ROOT,SETTINGS.compiler_cache_max_mib*1024**2)
+                        event('compiler.cache.restored',files=restored,key=COMPILER_KEY)
+                    else: COMPILER_RESTORE=path
+                else: event('compiler.cache.miss',key=COMPILER_KEY)
         except Exception as exc:
             event('compiler.cache.restore_error',detail=redact(str(exc))); COMPILER_RESTORE=None
     status('authenticated',owner='syndicatewaah')

@@ -47,7 +47,7 @@ if SETTINGS.mode=='inference' and TARGET!='cpu_int8':
     def reference_logits(tokens, original=False):
         # Full-prefix replay; original attention function is verbatim from the trainer.
         # Training-only gradient recomputation is deliberately excluded from both baselines.
-        with precision_scope(device), torch.autocast(device_type=device.type,dtype=dtype):
+        with eager_scope(device,policy['deferred_fusion']), precision_scope(device), torch.autocast(device_type=device.type,dtype=dtype):
             inp=torch.tensor([tokens],device=device,dtype=torch.long)
             query=torch.tensor([len(tokens)-1],device=device); target=torch.zeros(1,device=device,dtype=torch.long); retrieval=torch.zeros(1,device=device)
             if not original:
@@ -67,7 +67,7 @@ if SETTINGS.mode=='inference' and TARGET!='cpu_int8':
                 hidden=F.rms_norm(hidden.to(dtype),(model.embedding.shape[1],),model.final_norm,eps=1e-5)
             return F.linear(hidden[:,-1],model.head).float().squeeze(0)
 
-    def check_close(label,actual,expected,top=False):
+    def check_close(label,actual,expected,top=False,*,required=True):
         a,b=actual.float(),expected.float(); delta=a-b
         finite=torch.isfinite(a).all() & torch.isfinite(b).all()
         close=(delta.abs()<=PARITY_ATOL+PARITY_RTOL*b.abs()).all()
@@ -76,7 +76,32 @@ if SETTINGS.mode=='inference' and TARGET!='cpu_int8':
         f,c,g,max_abs,rms=torch.stack((finite.float(),close.float(),agree.float(),delta.abs().max(),delta.square().mean().sqrt())).cpu().tolist()
         passed=bool(f and c and g)
         event('parity',test=label,max_abs=max_abs,rms=rms,finite=bool(f),top1=bool(g) if top else None,passed=passed,atol=PARITY_ATOL,rtol=PARITY_RTOL)
-        if not passed: raise AssertionError(label+' parity failed; generation is blocked')
+        if required and not passed: raise AssertionError(label+' parity failed; generation is blocked')
+        return passed
+
+    def qualify_live_prefill():
+        """One live prompt gate before accepting any recovered qualification evidence."""
+        session=make_session(len(ids)+MAX_NEW_TOKENS)
+        try:
+            actual=session.run(ids); expected=reference_logits(ids)
+            check_close('live_prefill',actual,expected,top=True)
+        except AssertionError:
+            session.close()
+            diagnostic=make_session(len(ids)+MAX_NEW_TOKENS)
+            try:
+                query=torch.tensor([len(ids)-1],device=device,dtype=torch.long)
+                target=torch.zeros(1,device=device,dtype=torch.long)
+                retrieval=torch.zeros(1,device=device)
+                def observe(block,residual,production):
+                    reference,_=block(residual,query,target,retrieval)
+                    check_close(f'prefill_block_{block.i}_same_input',production,reference,required=False)
+                diagnostic.run(ids,prefill_observer=observe)
+            except Exception as exc:
+                event('prefill.diagnostic.error',detail=redact(str(exc)))
+            finally: diagnostic.close()
+            raise
+        finally: session.close()
+        return int(expected.argmax().item())
 
     from iq_runtime.qualification import qualify_decode_block
 
@@ -108,7 +133,7 @@ if SETTINGS.mode=='inference' and TARGET!='cpu_int8':
             return out,ms,ms
 
     def qualified_functions():
-        funcs=[store_recurrent_state,dense_mamba_decode,dense_attention_decode,stop_token_ids,verified_trajectory,AttentionCache.advance,residual_mlp,prefill_recurrent,select_token,fixed_ssd_chunk,parallel_chunk,parallel_prefill,recurrent_step,fp32_einsum,CompressorCache.seed,AttentionCache.prefill,stable_topk,CompressorCache.__init__,CompressorCache.append,AttentionCache.__init__,AttentionCache.forward,IQSession.__init__,IQSession.run,AttentionCache.static_decode,AttentionCache.decode,CompressorCache.static_append,memory_admission,reference_logits,original_attention_forward,check_close,reference_with_block_inputs,qualify_decode_blocks,qualify_decode_block,type(model).forward,type(model.blocks[0]).forward]
+        funcs=[store_recurrent_state,dense_mamba_decode,dense_attention_decode,stop_token_ids,verified_trajectory,AttentionCache.advance,residual_mlp,prefill_recurrent,select_token,fixed_ssd_chunk,parallel_chunk,parallel_prefill,recurrent_step,fp32_einsum,CompressorCache.seed,AttentionCache.prefill,stable_topk,CompressorCache.__init__,CompressorCache.append,AttentionCache.__init__,AttentionCache.forward,IQSession.__init__,IQSession.run,AttentionCache.static_decode,AttentionCache.decode,CompressorCache.static_append,memory_admission,reference_logits,original_attention_forward,check_close,qualify_live_prefill,reference_with_block_inputs,qualify_decode_blocks,qualify_decode_block,type(model).forward,type(model.blocks[0]).forward]
         funcs.extend(f for b in model.blocks if b.i in LAYERS for f in (type(b.mixer).forward,type(b.mixer).rope,type(b.mixer).overlap,type(b.mixer).overlap_memory))
         funcs.extend(type(b.mixer.core).step for b in model.blocks if b.i not in LAYERS)
         return funcs
@@ -126,6 +151,8 @@ if SETTINGS.mode=='inference' and TARGET!='cpu_int8':
     PORTABLE_KEY=identity({'schema':1,'checkpoint':manifest['training_sha256'],'source':SOURCE_DIGEST,'modules':MODULE_HASHES,'notebook':NOTEBOOK_EXECUTION_HASH,'live_code':stable_code_hash(qualified_functions()),'model':MODEL_ARTIFACTS,'config':cfg,'attention_config':[dataclasses.asdict(b.mixer.core.config) for b in model.blocks if b.i in LAYERS],'hardware':acc.identity(),'environment':hashlib.sha256((WORK/'environment-lock.txt').read_bytes()).hexdigest(),'compiler_key':COMPILER_KEY,'policy':policy,'ids':ids,'stop':sorted(stop_token_ids(tokenizer)),'max_new':MAX_NEW_TOKENS,'context':MAX_CONTEXT,'full_context':FULL_CONTEXT_TEST,'tolerances':[PARITY_ATOL,PARITY_RTOL]})
     SESSION_KEY=identity({'qualification':PORTABLE_KEY,'session':SETTINGS.inference_session})
     REQUEST_KEY=identity({'checkpoint':manifest['training_sha256'],'model':MODEL_ARTIFACTS,'ids':ids,'stop':sorted(stop_token_ids(tokenizer)),'max_new':MAX_NEW_TOKENS,'session':SETTINGS.inference_session,'schema':1})
+    with stage('live_prefill_parity'):
+        live_first_token=qualify_live_prefill()
     record=None
     if DURABLE is not None and SETTINGS.persist_inference and SETTINGS.reuse_qualification:
         with stage('qualification_recovery'):
@@ -134,12 +161,7 @@ if SETTINGS.mode=='inference' and TARGET!='cpu_int8':
                 recovered=json.loads(DURABLE.fetch(saved,WORK/'recovered-parity.json').read_bytes())
                 if not qualification_valid(recovered,PORTABLE_KEY,MAX_NEW_TOKENS,stop_token_ids(tokenizer),MAX_CONTEXT,FULL_CONTEXT_TEST,len(tokenizer)):
                     raise RuntimeError('Saved qualification evidence failed compatibility checks')
-                probe=make_session(len(ids)+MAX_NEW_TOKENS)
-                try:
-                    candidate=probe.run(ids); expected=reference_logits(ids)
-                    check_close('recovered_qualification_live_prefill',candidate,expected,top=True)
-                    if int(expected.argmax().item())!=recovered['verified_ids'][0]: raise RuntimeError('Saved qualification first token changed')
-                finally: probe.close()
+                if live_first_token!=recovered['verified_ids'][0]: raise RuntimeError('Saved qualification first token changed')
                 record=dict(recovered,source_run_id=recovered.get('source_run_id',recovered['run_id']),run_id=RUN_ID,fingerprint=fingerprint(),qualification_reused=True)
                 event('qualification.reused',key=PORTABLE_KEY,source_run_id=record['source_run_id'])
     recovered_phases=[]
@@ -152,10 +174,6 @@ if SETTINGS.mode=='inference' and TARGET!='cpu_int8':
             data=json.loads(DURABLE.fetch(saved,WORK/('recovered-'+name+'.json')).read_bytes())
             if data.get('schema')!=1 or data.get('key')!=key or data.get('phase')!=name or data.get('passed') is not True: raise RuntimeError('Invalid recovered phase evidence')
             if name=='context' and (not isinstance(data.get('context'),dict) or data['context'].get('context')!=MAX_CONTEXT or data['context'].get('passed') is not True): raise RuntimeError('Invalid recovered trained-context evidence')
-            if not recovered_phases:
-                probe=make_session(len(ids)+MAX_NEW_TOKENS)
-                try: check_close('phase_recovery_live_prefill',probe.run(ids),reference_logits(ids),top=True)
-                finally: probe.close()
             recovered_phases.append(name)
             event('qualification.phase_reused',phase=name,source_run_id=data['run_id'])
             return data
