@@ -38,6 +38,8 @@ FAULT=WORK/'fault.log'; fault_file=open(FAULT,'a'); faulthandler.enable(file=fau
 os.environ['HF_HOME']=str(ARTIFACTS/'hf-cache')
 os.environ.setdefault('TORCH_TPU_TIER3_COMPILATION_CACHE_ROOT',str(ARTIFACTS/'tpu-compile'))
 os.environ.setdefault('TORCHINDUCTOR_CACHE_DIR',str(ARTIFACTS/'cuda-compile'))
+if 'torch' in sys.modules and (SETTINGS.backend=='tpu' or (SETTINGS.backend=='auto' and HARDWARE[0])):
+    raise RuntimeError('Start IQ in a fresh Python process so TorchTPU tracing and precision are configured before import.')
 if SETTINGS.compiler_trace:
     os.environ['TORCH_TRACE']=str(WORK/'compiler-trace')
 else:
@@ -152,7 +154,7 @@ with stage('dependencies'):
             policy=SETTINGS.inference_policy(target)
             body=f"with eager_scope(a.device,{policy['deferred_fusion']!r}), precision_scope(a.device,{policy['attention_precision']!r}), torch.autocast(device_type='tpu',enabled=False):\n assert torch.isfinite((x@x).cpu()).all()"
             probe+="; from iq_runtime.backend import eager_scope; exec("+repr(body)+")"
-        env=os.environ.copy(); env['PYTHONPATH']=str(ROOT_MODULES)+os.pathsep+env.get('PYTHONPATH','')
+        env=os.environ.copy(); env['PYTHONPATH']=str(SOURCE_REPO)+os.pathsep+env.get('PYTHONPATH','')
         cmd([sys.executable,'-c',probe],env=env)
     TARGET=select_backend(SETTINGS,*HARDWARE,prepare_and_probe,lambda target,exc:event('backend.probe_failed',target=target,detail=redact(str(exc))))
     event('backend.selected',target=TARGET, inference_policy=SETTINGS.inference_policy(TARGET) if SETTINGS.mode=='inference' else None)

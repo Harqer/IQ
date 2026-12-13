@@ -4,7 +4,7 @@ from torch import nn
 from torch.nn import functional as F
 from transformers import AutoTokenizer
 from huggingface_hub import hf_hub_download as _hf_download
-from iq_runtime.backend import initialize,precision_scope
+from iq_runtime.backend import initialize,precision_scope,precision_probe
 with stage('source_and_accelerator'):
     acc=initialize(TARGET); device,dtype=acc.device,acc.dtype
     if COMPILER_RESTORE is not None and TARGET=='cuda':
@@ -45,6 +45,8 @@ with stage('source_and_accelerator'):
             with torch.autocast(device_type=device.type,enabled=False):
                 torch.testing.assert_close((a.float()@a.float()).cpu(),torch.full((2,2),180000.),rtol=1e-5,atol=1.)
         del a
+        if TARGET=='tpu' and SETTINGS.mode=='inference':
+            event('hardware.precision_verified',**precision_probe(device))
     free,total=acc.info()
     event('hardware',**acc.identity(),free_bytes=free,total_bytes=total,available_ram=psutil.virtual_memory().available)
     if free<7*1024**3: raise MemoryError('Need at least 7 GiB free accelerator memory before model recovery')

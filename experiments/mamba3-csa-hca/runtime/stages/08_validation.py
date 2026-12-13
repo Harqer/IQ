@@ -78,7 +78,9 @@ if SETTINGS.mode=='inference' and TARGET!='cpu_int8':
         event('parity',test=label,max_abs=max_abs,rms=rms,finite=bool(f),top1=bool(g) if top else None,passed=passed,atol=PARITY_ATOL,rtol=PARITY_RTOL)
         if not passed: raise AssertionError(label+' parity failed; generation is blocked')
 
-    def reference_with_recurrent_inputs(prefix):
+    from iq_runtime.qualification import qualify_decode_block
+
+    def reference_with_block_inputs(prefix):
         """Capture only the final-token tensors from the independent full-prefix oracle."""
         inputs={}; outputs={}; handles=[]
         def capture(block,args,out):
@@ -86,27 +88,18 @@ if SETTINGS.mode=='inference' and TARGET!='cpu_int8':
             outputs[block.i]=out[0][:,-1:].detach().clone()
         try:
             for block in model.blocks:
-                if block.i not in LAYERS:
-                    handles.append(block.register_forward_hook(capture))
+                handles.append(block.register_forward_hook(capture))
             expected=reference_logits(prefix)
         finally:
             for handle in handles: handle.remove()
         return expected,inputs,outputs
 
-    def qualify_recurrent_decode(session, inputs, outputs):
-        """Compare actual production blocks on identical real cache and input tensors."""
+    def qualify_decode_blocks(session, inputs, outputs):
+        """Compare each production block with eager and independent full-prefix output."""
         with torch.inference_mode(), eager_scope(device,policy['deferred_fusion']), precision_scope(device), torch.autocast(device_type=device.type,dtype=dtype):
             for block in model.blocks:
-                if block.i in LAYERS: continue
-                state=session.states[block.i]
-                eager_state=state.clone_state(); production_state=state.clone_state()
-                step=session.mamba_steps[block.i]
-                eager=dense_mamba_decode(block,inputs[block.i],eager_state,step,dtype)
-                production=session.mamba_decode(block,inputs[block.i],production_state,step,dtype)
-                check_close(f'production_mimo_{block.i}_output',production,eager)
-                for key in ('angle','ssm','k','v'):
-                    check_close(f'production_mimo_{block.i}_{key}',getattr(production_state,key),getattr(eager_state,key))
-                check_close(f'production_mimo_{block.i}_reference_block',production,outputs[block.i])
+                production=qualify_decode_block(session,block,inputs[block.i],check_close)
+                check_close(f'production_block_{block.i}_reference',production,outputs[block.i])
 
     # Wall time is portable and includes dispatch/compilation. Device event time is CUDA-only.
     class Timer:
@@ -115,7 +108,7 @@ if SETTINGS.mode=='inference' and TARGET!='cpu_int8':
             return out,ms,ms
 
     def qualified_functions():
-        funcs=[store_recurrent_state,dense_mamba_decode,dense_attention_decode,stop_token_ids,verified_trajectory,AttentionCache.advance,residual_mlp,prefill_recurrent,select_token,fixed_ssd_chunk,parallel_chunk,parallel_prefill,recurrent_step,fp32_einsum,CompressorCache.seed,AttentionCache.prefill,stable_topk,CompressorCache.__init__,CompressorCache.append,AttentionCache.__init__,AttentionCache.forward,IQSession.__init__,IQSession.run,AttentionCache.static_decode,AttentionCache.decode,CompressorCache.static_append,memory_admission,reference_logits,original_attention_forward,check_close,reference_with_recurrent_inputs,qualify_recurrent_decode,type(model).forward,type(model.blocks[0]).forward]
+        funcs=[store_recurrent_state,dense_mamba_decode,dense_attention_decode,stop_token_ids,verified_trajectory,AttentionCache.advance,residual_mlp,prefill_recurrent,select_token,fixed_ssd_chunk,parallel_chunk,parallel_prefill,recurrent_step,fp32_einsum,CompressorCache.seed,AttentionCache.prefill,stable_topk,CompressorCache.__init__,CompressorCache.append,AttentionCache.__init__,AttentionCache.forward,IQSession.__init__,IQSession.run,AttentionCache.static_decode,AttentionCache.decode,CompressorCache.static_append,memory_admission,reference_logits,original_attention_forward,check_close,reference_with_block_inputs,qualify_decode_blocks,qualify_decode_block,type(model).forward,type(model.blocks[0]).forward]
         funcs.extend(f for b in model.blocks if b.i in LAYERS for f in (type(b.mixer).forward,type(b.mixer).rope,type(b.mixer).overlap,type(b.mixer).overlap_memory))
         funcs.extend(type(b.mixer.core).step for b in model.blocks if b.i not in LAYERS)
         return funcs
@@ -267,14 +260,11 @@ if SETTINGS.mode=='inference' and TARGET!='cpu_int8':
                         tokens=list(prefix); times=[]
                         for i in range(2):
                             chosen=int(ref.argmax().cpu().item()); tokens.append(chosen)
-                            if i==0:
-                                (ref,block_inputs,block_outputs),rm,_=timer.run(lambda:reference_with_recurrent_inputs(tokens))
-                                qualify_recurrent_decode(session,block_inputs,block_outputs)
-                                del block_inputs,block_outputs
-                            else:
-                                ref,rm,_=timer.run(lambda:reference_logits(tokens))
+                            (ref,block_inputs,block_outputs),rm,_=timer.run(lambda:reference_with_block_inputs(tokens))
+                            qualify_decode_blocks(session,block_inputs,block_outputs)
+                            del block_inputs,block_outputs
                             cached,cm,_=timer.run(lambda:session.run([chosen],check_finite=False))
-                            check_close(f'trained_context_decode_{i}',cached,ref,top=True); times.append({'cached_ms':cm,'reference_ms':rm,'reference_hooks':i==0})
+                            check_close(f'trained_context_decode_{i}',cached,ref,top=True); times.append({'cached_ms':cm,'reference_ms':rm,'reference_hooks':True})
                         assert session.pos==MAX_CONTEXT
                         try: session.run([tokens[-1]])
                         except ValueError: pass

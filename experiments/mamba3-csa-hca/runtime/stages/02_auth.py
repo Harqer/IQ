@@ -27,6 +27,7 @@ with stage('authentication'):
     event('auth.ok',owner=api.whoami()['name'],bucket=BUCKET)
     from iq_runtime.persistence import DurableStore,identity,archive_tree,restore_tree,evidence_archive
     import platform
+    from iq_runtime.config import TPU_ALLOW_EXCESS_PRECISION
     if (SETTINGS.mode=='inference' and SETTINGS.persist_inference) or (SETTINGS.persist_compiler_cache and TARGET in ('tpu','cuda')):
         DURABLE=DurableStore(api,SETTINGS.bucket_budget_gib,ARTIFACTS/'durable')
     EVIDENCE_SEQUENCE=globals().get("EVIDENCE_SEQUENCE",0)
@@ -46,7 +47,7 @@ with stage('authentication'):
             if required: raise RuntimeError('Durable inference needs bucket write permission and available storage') from exc
     if DURABLE is not None and SETTINGS.persist_compiler_cache and TARGET in ('tpu','cuda'):
         driver=subprocess.check_output(['nvidia-smi','--query-gpu=driver_version','--format=csv,noheader'],text=True).strip() if TARGET=='cuda' else None
-        COMPILER_KEY=identity({'target':TARGET,'driver':driver,'compiler_env':{k:os.environ.get(k) for k in ('XLA_FLAGS','TORCH_TPU_DEFER_AND_FUSE','TORCH_TPU_ENABLE_DEBUG_CHECKS','TORCH_TPU_LAUNCH_BLOCKING','TORCHINDUCTOR_FORCE_DISABLE_CACHES')},'platform':platform.platform(),'python':sys.version,'env':hashlib.sha256((WORK/'environment-lock.txt').read_bytes()).hexdigest(),'revision':REV,'modules':MODULE_HASHES,'notebook':NOTEBOOK_EXECUTION_HASH,'policy':SETTINGS.inference_policy(TARGET),'mode':SETTINGS.mode,'compile_training_ssd':SETTINGS.compile_training_ssd})
+        COMPILER_KEY=identity({'target':TARGET,'driver':driver,'compiler_env':{k:os.environ.get(k) for k in ('XLA_FLAGS','TORCH_TPU_DEFER_AND_FUSE','TORCH_TPU_ENABLE_DEBUG_CHECKS','TORCH_TPU_LAUNCH_BLOCKING','TORCHINDUCTOR_FORCE_DISABLE_CACHES')},'platform':platform.platform(),'python':sys.version,'env':hashlib.sha256((WORK/'environment-lock.txt').read_bytes()).hexdigest(),'revision':REV,'modules':MODULE_HASHES,'notebook':NOTEBOOK_EXECUTION_HASH,'policy':SETTINGS.inference_policy(TARGET),'allow_excess_precision':TPU_ALLOW_EXCESS_PRECISION if TARGET=='tpu' else None,'mode':SETTINGS.mode,'compile_training_ssd':SETTINGS.compile_training_ssd})
         COMPILER_ROOT=ARTIFACTS/('native-compiler-'+COMPILER_KEY); COMPILER_ROOT.mkdir(exist_ok=True)
         if TARGET=='tpu':
             os.environ['TORCH_TPU_TIER2_COMPILATION_CACHE']='iq-'+COMPILER_KEY[:24]

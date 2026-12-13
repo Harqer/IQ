@@ -1,6 +1,7 @@
 """Hardware selection before installing backend-specific packages. No mid-run fallback."""
 import os, shutil, subprocess, contextlib
 from pathlib import Path
+from .config import TPU_ALLOW_EXCESS_PRECISION
 
 def hardware_signals():
     tpu=bool(os.environ.get('COLAB_TPU_ADDR') or os.environ.get('TPU_ACCELERATOR_TYPE') or os.environ.get('TPU_NAME') or list(Path('/dev').glob('accel*')) or list(Path('/dev/vfio').glob('[0-9]*')))
@@ -39,6 +40,33 @@ def eager_scope(device, enabled=True):
         return torch.tpu.set_eager_mode(torch.tpu.EagerMode.DEFER_AND_FUSE)
     return contextlib.nullcontext()
 
+def precision_probe(device, backend="tpu"):
+    """Verify actual eager and compiled MXU precision and BF16 rounding.
+
+    Binary fractions give exact CPU expectations; diagonal matrices exercise
+    MXU contraction without cancellation. No model weights or random inputs.
+    Run before model compilation with the immutable precision configuration.
+    """
+    import torch
+    eye=torch.eye(128,dtype=torch.float32,device="cpu")
+    a=eye*(1+2**-12); b=eye*(1+2**-10)
+    expected_fp32=(a.double()@b.double()).float()
+    c=(eye*(1+2**-6)).bfloat16(); d=(eye*(1+2**-7)).bfloat16()
+    expected_round=(c.float()@d.float()).bfloat16().float()
+    def compute(a,b,c,d,scale):
+        return a@b, (c@d)*scale
+    compiled=torch.compile(compute,backend=backend,fullgraph=True,dynamic=False)
+    inputs=tuple(x.to(device) for x in (a,b,c,d,torch.ones(1,dtype=torch.float32)))
+    with torch.inference_mode(), precision_scope(device), torch.autocast(device_type=device.type,enabled=False):
+        for label,fn in (("eager",compute),("compiled",compiled)):
+            high,rounded=fn(*inputs)
+            if high.dtype!=torch.float32 or rounded.dtype!=torch.float32:
+                raise RuntimeError(label+" precision probe returned unexpected dtype")
+            torch.testing.assert_close(high.cpu(),expected_fp32,atol=1e-7,rtol=0,msg=label+" FP32 MXU precision contract failed")
+            torch.testing.assert_close(rounded.cpu(),expected_round,atol=0,rtol=0,msg=label+" BF16 intermediate rounding contract failed")
+    return {"mxu_fp32":"HIGHEST","bf16_intermediate_rounding":"preserved","eager_and_compiled":True}
+
+
 def initialize(target):
     import torch
     import importlib.metadata as im
@@ -47,6 +75,8 @@ def initialize(target):
             self.target=target
             if target=='tpu':
                 import torch_tpu  # register backend before probing
+                torch.tpu.allow_excess_precision=TPU_ALLOW_EXCESS_PRECISION
+                if torch.tpu.allow_excess_precision!=TPU_ALLOW_EXCESS_PRECISION: raise RuntimeError("TPU excess precision policy rejected")
                 if not torch.accelerator.is_available() or torch.accelerator.current_accelerator().type!='tpu': raise RuntimeError('TorchTPU initialization failed; no silent fallback')
                 if torch.accelerator.device_count()!=1: raise RuntimeError('Select a single-chip TPU v5e-1')
                 self.device=torch.device('tpu',torch.accelerator.current_device_index()); self.dtype=torch.bfloat16
@@ -82,7 +112,7 @@ def initialize(target):
             if self.mem:self.mem.reset_peak_memory_stats()
         def identity(self):
             v={'device':str(self.device),'name':self.name,'torch':str(torch.__version__),'precision':torch.get_float32_matmul_precision(),'dtype':str(self.dtype)}
-            if target=='tpu':v.update({k:im.version(k) for k in ('torch_tpu','libtpu')},mxu_reference_precision='HIGHEST')
+            if target=='tpu':v.update({k:im.version(k) for k in ('torch_tpu','libtpu')},mxu_reference_precision='HIGHEST',allow_excess_precision=torch.tpu.allow_excess_precision)
             elif target=='cuda':v.update(cuda=torch.version.cuda,capability=torch.cuda.get_device_capability(self.device),tf32=torch.backends.cuda.matmul.allow_tf32)
             return v
     return Accelerator()

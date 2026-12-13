@@ -15,6 +15,7 @@ MIN_STEP = 1053
 KNOWN_MANIFEST_SHA = '6745850f7d44d5f754ec049fb30e8ce3287ea8bf869fda868d5f43dfdb98e570'
 DATASETS_PIN = '4.8.5'  # candidate; legacy version not recorded
 MEMORY_RESERVE_BYTES = 2*1024**3
+TPU_ALLOW_EXCESS_PRECISION = False
 TPU_PINS = {'torch':'2.13.0','torch_tpu':'0.2.0','libtpu':'0.0.50'}
 
 @dataclass(frozen=True)
@@ -28,9 +29,9 @@ class Settings:
     compile_mamba_decode: Optional[bool] = None # auto: TPU on, CUDA off; parity required
     tpu_deferred_fusion: bool = True
     tpu_compile_ssd: bool = True
-    tpu_attention_precision: str = "HIGH" # candidate; Mamba/reference retain HIGHEST
-    tpu_prefill_tile_tokens: int = 128 # projection tile; no padding of actual model inputs
-    tpu_ssd_chunk_tokens: int = 32 # rank-4 x 32 = 128-wide SSD contraction candidate
+    tpu_attention_precision: str = "HIGHEST" # one precision contract for all compiled inference
+    tpu_prefill_tile_tokens: int = 8 # match checkpoint trainer projection geometry by default
+    tpu_ssd_chunk_tokens: int = 8 # match checkpoint trainer SSD geometry by default
     prefill_tile_tokens: int = 64 # projection tile; SSD inner scan stays 8
     full_context_test: bool = True
     profile_tpu: bool = True
@@ -63,7 +64,7 @@ class Settings:
         if self.mode not in ('inference','train'): raise ValueError('mode must be inference or train')
         if self.backend not in ('auto','tpu','cuda','cpu_int8'): raise ValueError('invalid backend')
         if type(self.prefill_tile_tokens) is not int or self.prefill_tile_tokens not in (8,16,32,64,128): raise ValueError('prefill_tile_tokens must be 8, 16, 32, 64 or 128')
-        if self.tpu_attention_precision not in ('HIGHEST','HIGH'): raise ValueError('TPU attention precision must be HIGHEST or HIGH')
+        if self.tpu_attention_precision != 'HIGHEST': raise ValueError('TPU inference requires a single HIGHEST precision contract')
         if type(self.tpu_prefill_tile_tokens) is not int or self.tpu_prefill_tile_tokens not in (8,16,32,64,128): raise ValueError('invalid TPU projection tile')
         if type(self.tpu_ssd_chunk_tokens) is not int or self.tpu_ssd_chunk_tokens not in (8,16,32) or self.tpu_prefill_tile_tokens<self.tpu_ssd_chunk_tokens: raise ValueError('TPU SSD chunk must be 8, 16 or 32 and fit projection tile')
         if self.compile_mamba_decode is not None and type(self.compile_mamba_decode) is not bool: raise ValueError('compile_mamba_decode must be bool or None')
