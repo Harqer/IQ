@@ -49,9 +49,13 @@ def parallel_chunk(q, k, v, old_k, old_v, initial, log_a, beta, gamma, mimo_x):
     pv = torch.cat((old_v[:,None],v[:,:-1]),1).float().permute(0,2,1,3).unsqueeze(3) * mimo_x.float()[None,:,None]
     b,n,t,r,s = qn.shape
     p = vv.shape[-1]
-    prefix = log_a.float().transpose(1,2).cumsum(-1)
+    increments = log_a.float().transpose(1,2)
+    prefix = increments.cumsum(-1)
     idx = torch.arange(t,device=q.device)
-    delta = prefix.unsqueeze(-1)-prefix.unsqueeze(-2)
+    # Each column j accumulates only the increments after source token j.
+    # Subtracting two rounded prefixes loses short intervals after a large
+    # earlier decay. Direct segmented sums retain those increments in FP32.
+    delta = torch.where(idx[:,None]>idx[None,:],increments.unsqueeze(-1),0.).cumsum(-2)
     decay = torch.exp(delta.clamp_max(0)).masked_fill(idx[:,None]<idx[None,:],0)
     # Matrix contractions parallel across all query positions, heads and ranks.
     q2 = qn.reshape(b,n,t*r,s)
