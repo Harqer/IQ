@@ -92,14 +92,24 @@ if SETTINGS.mode=='inference' and TARGET!='cpu_int8':
                 query=torch.tensor([len(ids)-1],device=device,dtype=torch.long)
                 target=torch.zeros(1,device=device,dtype=torch.long)
                 retrieval=torch.zeros(1,device=device)
+                suspects={}
                 def observe(block,residual,production):
                     reference,_=block(residual,query,target,retrieval)
                     check_close(f'prefill_block_{block.i}_same_input',production,reference,required=False)
-                def observe_ssd(layer,chunk,args,actual):
-                    compare_ssd_paths(f'prefill_ssd_block_{layer}_chunk_{chunk}',actual,args,parallel_chunk,
-                                      policy['ssd_chunk_tokens'],lambda label,a,b:check_close(label,a,b,required=False))
-                diagnostic.run(ids,prefill_observer=observe,
-                               ssd_observer=observe_ssd if policy['ssd_compile_backend'] else None)
+                    if TARGET=='tpu' and block.i not in LAYERS:
+                        error=float((production.float()-reference.float()).abs().max().item())
+                        if error>0 and ('first' not in suspects or error>suspects['worst'][0]):
+                            sample=(error,block,residual.cpu(),production.cpu())
+                            suspects.setdefault('first',sample)
+                            suspects['worst']=sample
+                replay=diagnostic.run(ids,prefill_observer=observe)
+                check_close('prefill_diagnostic_replay_vs_live',replay,actual,required=False)
+                seen=set()
+                for _,block,residual,production in suspects.values():
+                    if block.i in seen: continue
+                    seen.add(block.i)
+                    compare_mamba_prefill_modes(diagnostic,block,residual,production,query,target,retrieval,parallel_prefill,
+                                                lambda label,a,b:check_close(label,a,b,required=False))
             except Exception as exc:
                 event('prefill.diagnostic.error',detail=redact(str(exc)))
             finally: diagnostic.close()
@@ -107,7 +117,7 @@ if SETTINGS.mode=='inference' and TARGET!='cpu_int8':
         finally: session.close()
         return int(expected.argmax().item())
 
-    from iq_runtime.qualification import qualify_decode_block, compare_ssd_paths
+    from iq_runtime.qualification import qualify_decode_block, compare_mamba_prefill_modes
 
     def reference_with_block_inputs(prefix):
         """Capture only the final-token tensors from the independent full-prefix oracle."""

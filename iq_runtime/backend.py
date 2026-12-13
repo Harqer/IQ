@@ -38,10 +38,11 @@ def precision_scope(device, level="HIGHEST"):
     return contextlib.nullcontext()
 
 def eager_scope(device, enabled=True):
-    """Fuse uncompiled TPU glue; never alter CUDA/CPU execution."""
-    if device.type=='tpu' and enabled:
+    """Select an explicit TPU eager policy; never alter CUDA/CPU execution."""
+    if device.type=='tpu':
         import torch
-        return torch.tpu.set_eager_mode(torch.tpu.EagerMode.DEFER_AND_FUSE)
+        mode=torch.tpu.EagerMode.DEFER_AND_FUSE if enabled else torch.tpu.EagerMode.DEFER_NEVER
+        return torch.tpu.set_eager_mode(mode)
     return contextlib.nullcontext()
 
 def precision_probe(device, backend="tpu"):
