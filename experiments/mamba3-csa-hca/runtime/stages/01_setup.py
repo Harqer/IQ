@@ -111,11 +111,17 @@ def stage(name):
 
 def cmd(args, log=True, **kw):
     p=subprocess.Popen(args,stdout=subprocess.PIPE,stderr=subprocess.STDOUT,text=True,bufsize=1,**kw)
+    failure_detail=None
     for line in p.stdout:
-        print(redact(line.rstrip()),flush=True)
+        safe_line=redact(line.rstrip())
+        print(safe_line,flush=True)
+        if log and safe_line.startswith(("RuntimeError:", "AssertionError:", "ImportError:", "ModuleNotFoundError:", "ERROR:")):
+            failure_detail=safe_line
         if log:
             with (WORK/'setup.log').open('a') as f: f.write(redact(line))
-    if p.wait(): raise RuntimeError(f'Command failed: {args[0]} (exit {p.returncode})')
+    if p.wait():
+        detail=': '+failure_detail if failure_detail else ''
+        raise RuntimeError(f'Command failed: {args[0]} (exit {p.returncode})'+detail)
 
 with stage('dependencies'):
     assert shutil.disk_usage(BASE).free >= 10*1024**3, 'Need at least 10 GiB free disk'

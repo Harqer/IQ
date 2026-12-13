@@ -37,4 +37,9 @@ elif TARGET=='cpu_int8':
             atomic_json(WORK/'result.json',result); status('cpu_fallback_unqualified',**{k:v for k,v in result.items() if k not in ('run_id','production_certified')}); print(result['continuation'])
         finally: session.close()
 
+else:
+    with stage('inference_ready'):
+        status('initialized',checkpoint_step=manifest['step'],revision=REV,device=str(device))
+        event('inference.ready',checkpoint_step=manifest['step'],revision=REV,device=str(device))
+
 finish_cell('dispatch')

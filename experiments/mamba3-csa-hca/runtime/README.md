@@ -2,7 +2,13 @@
 
 This directory is the source-controlled entry point for the durable Colab workflow; the implementation is in the repository root's `iq_runtime` package. The earlier experiment notebook is historical and is not the durable runtime entry point. No embedded model implementation or live method replacement is needed.
 
-Use a clean checkout of the intended commit. In a fresh Colab Python runtime, from the checkout root:
+Use a clean checkout of the intended commit. For TPU-only Colab execution, run the repository CLI in a fresh process, without importing Torch or initializing TPU in the notebook kernel:
+
+```sh
+python -B -u experiments/mamba3-csa-hca/runtime/launcher.py --prompt "The capital of France is" --max-new-tokens 32
+```
+
+The CLI initializes, qualifies, and generates in order and exits on failure. The TPU must be free before launching; the CLI does not release another process's device allocation. The `initialized` status indicates model readiness, not numerical qualification. For interactive programmatic execution in a fresh Python process, from the checkout root:
 
 ```python
 import sys

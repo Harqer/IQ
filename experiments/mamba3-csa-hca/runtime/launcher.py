@@ -1,4 +1,4 @@
-"""Execute the source-controlled durable IQ stages in a single notebook session."""
+"""Execute the source-controlled durable IQ stages in a single inference process."""
 from pathlib import Path
 import hashlib
 import subprocess
@@ -48,3 +48,27 @@ class IQRun:
 
     def generate(self):
         self.run_stage('09_generation')
+
+
+def main(argv=None):
+    """TPU-only Colab entry point; the notebook kernel never imports the backend."""
+    import argparse
+    parser=argparse.ArgumentParser(description="IQ durable TPU inference")
+    parser.add_argument('--prompt',default='The capital of France is')
+    parser.add_argument('--max-new-tokens',type=int,default=32)
+    args=parser.parse_args(argv)
+    if 'torch' in sys.modules or 'torch_tpu' in sys.modules:
+        raise RuntimeError('Launch this script in a fresh Python process before importing Torch')
+    sys.dont_write_bytecode=True
+    sys.path.insert(0,str(ROOT))
+    from iq_runtime.config import Settings
+    run=IQRun(Settings(mode='inference',backend='tpu',allow_cpu_int8=False,
+                       prompt=args.prompt,max_new_tokens=args.max_new_tokens))
+    print('SOURCE VERIFIED:',run.revision,flush=True)
+    run.initialize()
+    run.qualify()
+    run.generate()
+
+
+if __name__=='__main__':
+    main()

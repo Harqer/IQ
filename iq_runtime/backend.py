@@ -20,11 +20,15 @@ def choose_backend(settings,tpu,gpu):
 
 def select_backend(settings,tpu,gpu,probe,on_failure=lambda target,err:None):
     """Probe candidates in isolated subprocesses; never fall back after model execution."""
+    last_error=None
     for target in backend_candidates(settings,tpu,gpu):
         try: probe(target)
-        except Exception as exc: on_failure(target,exc)
+        except Exception as exc:
+            on_failure(target,exc)
+            if settings.backend!='auto': raise
+            last_error=exc
         else: return target
-    raise RuntimeError('All requested attached backend probes failed; change Colab runtime and retry')
+    raise RuntimeError('All requested attached backend probes failed') from last_error
 
 def precision_scope(device, level="HIGHEST"):
     """Set MXU precision at the execution boundary, outside compiled graphs."""
