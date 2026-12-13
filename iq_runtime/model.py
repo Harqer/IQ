@@ -1,0 +1,314 @@
+"""Shared IQ construction and immutable schema-10 training/inference oracles."""
+import copy, hashlib, math, json, re
+from pathlib import Path
+import torch
+from torch import nn
+from torch.nn import functional as F
+from torch.utils.checkpoint import checkpoint as recompute
+from transformers import AutoTokenizer
+from huggingface_hub import hf_hub_download
+from .config import LAYERS
+from .cache import fp32_einsum, stable_topk
+
+def path_sha(p):
+    with open(p,'rb') as f: return hashlib.file_digest(f,'sha256').hexdigest()
+
+def attention_states(state):
+    """Accept nested numeric-layer maps or flat named layer states, never initialize missing layers."""
+    found=[]
+    def walk(obj,path=()):
+        if not isinstance(obj,dict): return
+        for k in obj:
+            if isinstance(k,str) and k.endswith('hca_bias'):
+                prefix=k[:-len('hca_bias')]
+                if prefix+'core.q_a_proj.weight' in obj:
+                    nums=re.findall(r'\d+', '.'.join(map(str,path))+'.'+prefix)
+                    if not nums: raise ValueError('Cannot identify attention layer: '+str(path))
+                    sd={a[len(prefix):]:v for a,v in obj.items() if isinstance(a,str) and a.startswith(prefix) and torch.is_tensor(v)}
+                    found.append((int(nums[-1]),sd))
+        for k,v in obj.items():
+            if isinstance(v,dict): walk(v,path+(k,))
+    if 'attention' in state and isinstance(state['attention'],dict) and all(str(k).isdigit() for k in state['attention']) and set(map(int,state['attention']))==set(LAYERS):
+        return {int(k):v for k,v in state['attention'].items()}
+    walk(state)
+    if len(found)!=6: raise RuntimeError(f'Expected six saved fused-attention states, found {len(found)}; keys: {list(state)}')
+    result=dict(found)
+    if set(result)!=set(LAYERS): raise RuntimeError(f'Unexpected attention layer identifiers: {list(result)}')
+    return result
+
+def parallel_chunk(q, k, v, old_k, old_v, initial, log_a, beta, gamma, mimo_x):
+    """q/k: B,T,R,N,S; v: B,T,N,P; initial: B,N,P,S.
+    log_a/beta/gamma: B,T,N; mimo_x: N,R,P. Return B,T,R,N,P and final state.
+    No token loop or full [B,T,N,P,S] state materialization.
+    """
+    # B,N,T,R,S/P; current and previous-token MIMO contributions.
+    qn = q.float().permute(0,3,1,2,4)
+    kn = k.float().permute(0,3,1,2,4)
+    pk = torch.cat((old_k[:,None], k[:,:-1].to(old_k.dtype)),1).float().permute(0,3,1,2,4)
+    vv = v.float().permute(0,2,1,3).unsqueeze(3) * mimo_x.float()[None,:,None]
+    pv = torch.cat((old_v[:,None],v[:,:-1]),1).float().permute(0,2,1,3).unsqueeze(3) * mimo_x.float()[None,:,None]
+    b,n,t,r,s = qn.shape
+    p = vv.shape[-1]
+    prefix = log_a.float().transpose(1,2).cumsum(-1)
+    idx = torch.arange(t,device=q.device)
+    delta = prefix.unsqueeze(-1)-prefix.unsqueeze(-2)
+    decay = torch.exp(delta.clamp_max(0)).masked_fill(idx[:,None]<idx[None,:],0)
+    # Matrix contractions parallel across all query positions, heads and ranks.
+    q2 = qn.reshape(b,n,t*r,s)
+    def contribution(keys, values, coeff):
+        dots = torch.matmul(q2,keys.reshape(b,n,t*r,s).transpose(-1,-2)).reshape(b,n,t,r,t,r)
+        weighted = dots * (decay * coeff.float().transpose(1,2).unsqueeze(-2))[:,:, :,None,:,None]
+        out = torch.matmul(weighted.reshape(b,n,t*r,t*r),values.reshape(b,n,t*r,p)).reshape(b,n,t,r,p)
+        last = (decay[:,:,-1,:]*coeff.float().transpose(1,2))[:,:,:,None,None]
+        final = torch.matmul((values*last).reshape(b,n,t*r,p).transpose(-1,-2),keys.reshape(b,n,t*r,s))
+        return out, final
+    cur, cur_state = contribution(kn,vv,gamma)
+    prev, prev_state = contribution(pk,pv,beta)
+    base = torch.matmul(q2,initial.float().transpose(-1,-2)).reshape(b,n,t,r,p)
+    base = base * prefix.exp()[:,:,:,None,None]
+    final = initial.float()*prefix[:,:,-1,None,None].exp()+cur_state+prev_state
+    return (base+cur+prev).permute(0,2,3,1,4),final
+
+def parallel_prefill(mixer, x, state=None, chunk_size=32, *, chunk_fn=None):
+    """Candidate for IQ's Mamba3CPU checkpoint-compatible module on TPU/CUDA.
+    Preserve native CUDA MIMO when already available. No CPU fallback.
+    The chunk loop is bounded; all tokens inside a chunk execute in parallel.
+    """
+    from iq_model.state.mamba3_cpu import CPUMamba3State
+    c=mixer.core; cfg=mixer.config
+    if chunk_fn is None: chunk_fn=parallel_chunk
+    b,t,d=x.shape
+    if t==0: raise ValueError('Empty training sequence')
+    if chunk_size<1: raise ValueError('Invalid chunk size')
+    if state is None:
+        state=CPUMamba3State.create(batch=b,config=cfg,device=x.device,kv_dtype=x.dtype)
+    n,p,s,r=cfg.nheads,cfg.headdim,cfg.d_state,cfg.mimo_rank
+    z,v,bk,cq,rawdt,rawa,rawtrap,rawangle=c.in_proj(x).split([c.d_inner,c.d_inner,s*r,s*r,n,n,n,c.num_rope_angles],-1)
+    a=-(rawa.float().clamp_min(0)+(1-rawa.float().clamp_max(0)).reciprocal())
+    a=a.clamp_max(-1e-4)
+    dt=F.softplus(rawdt.float()+c.dt_bias)
+    trap=rawtrap.sigmoid().float()
+    log_a=a*dt; beta=(1-trap)*dt*log_a.exp(); gamma=trap*dt
+    # Rotary phase is a prefix sum, not one update per token.
+    angles=state.angle[:,None]+(rawangle.float().tanh().unsqueeze(2)*dt.unsqueeze(-1)*math.pi).cumsum(1)
+    v=v.reshape(b,t,n,p); z=z.reshape(b,t,n,p)
+    def rotate(raw,norm,bias):
+        y=norm(raw.reshape(b,t,r,1,s)).expand(-1,-1,-1,n,-1)
+        dtype=y.dtype
+        y=y.float()+bias.permute(1,0,2)[None,None]
+        cos=angles.cos().unsqueeze(2); sin=angles.sin().unsqueeze(2)
+        pad=s//2-angles.shape[-1]
+        if pad: cos=F.pad(cos,(0,pad),value=1); sin=F.pad(sin,(0,pad),value=0)
+        u,w=y.chunk(2,-1)
+        return torch.cat((u*cos-w*sin,w*cos+u*sin),-1).to(dtype)
+    q=rotate(cq,c.C_norm,c.C_bias); k=rotate(bk,c.B_norm,c.B_bias)
+    outputs=[]; ss=state.ssm; pk=state.k; pv=state.v
+    for start in range(0,t,chunk_size):
+        sl=slice(start,min(t,start+chunk_size))
+        o,ss=chunk_fn(q[:,sl],k[:,sl],v[:,sl],pk,pv,ss,log_a[:,sl],beta[:,sl],gamma[:,sl],c.mimo_x)
+        pk=k[:,sl][:,-1].to(state.k.dtype); pv=v[:,sl][:,-1].to(state.v.dtype)
+        outputs.append(o)
+    o=torch.cat(outputs,1)
+    xv=v.float().unsqueeze(2)*c.mimo_x.permute(1,0,2).float()[None,None]
+    o=o+xv*c.D[None,None,None,:,None]
+    if cfg.outproj_norm:
+        y=c._postprocess(o.reshape(b*t,r,n,p),z.reshape(b*t,n,p)).reshape(b,t,n,p)
+    else:
+        zg=z.float().unsqueeze(2)*c.mimo_z.permute(1,0,2).float()[None,None]
+        y=torch.einsum('btrnp,rnp->btnp',o*zg*zg.sigmoid(),c.mimo_o.permute(1,0,2).float())
+    return c.out_proj(y.reshape(b,t,c.d_inner).to(x.dtype)),CPUMamba3State(angle=angles[:,-1],ssm=ss,k=pk,v=pv)
+
+def build_model(state,device,dtype,*,target,token,artifact_path):
+    from iq_model.attention.compressed import CompressedContextConfig,CompressedSparseContextAttention
+    from iq_model.state.mamba3_cpu import CPUConfig,Mamba3CPU,CPUMamba3State
+    from iq_runtime import quantized_cpu as qcpu
+    packed=target=='cpu_int8'
+    if packed: qcpu.configure_engine()
+    cfg=state['config']; att=attention_states(state)
+    foundation=cfg['foundation']; foundation_rev=cfg['foundation_revision']
+    if not all(re.fullmatch(r'[0-9a-f]{40}',str(cfg[k])) for k in ('foundation_revision','tokenizer_revision')): raise RuntimeError('Foundation/tokenizer revisions must be immutable Git commits')
+    tokenizer=AutoTokenizer.from_pretrained(cfg['tokenizer'],revision=cfg['tokenizer_revision'],token=token,trust_remote_code=False)
+    base_path=hf_hub_download(foundation,'pytorch_model.bin',revision=foundation_rev,token=token)
+    config_path=Path(hf_hub_download(foundation,'config.json',revision=foundation_rev,token=token))
+    fcfg=json.loads(config_path.read_text())
+    MODEL_ARTIFACTS={'foundation':foundation,'foundation_revision':foundation_rev,'foundation_weights_sha256':path_sha(base_path),'foundation_config_sha256':path_sha(config_path),'tokenizer':cfg['tokenizer'],'tokenizer_revision':cfg['tokenizer_revision'],'tokenizer_vocab_sha256':hashlib.sha256(json.dumps(tokenizer.get_vocab(),sort_keys=True).encode()).hexdigest()}
+    tmp=artifact_path.with_suffix('.tmp'); tmp.write_text(json.dumps(MODEL_ARTIFACTS,indent=2)); tmp.replace(artifact_path)
+    assert fcfg['n_layer']==24 and fcfg['d_model']==2048 and fcfg['vocab_size']==128256
+    base=torch.load(base_path,map_location='cpu',weights_only=True,mmap=True)
+    if 'state_dict' in base: base=base['state_dict']
+    assert 'backbone.embedding.weight' in base and 'backbone.norm_f.weight' in base
+    acfg={int(k):v for k,v in cfg['attention_config'].items()}
+    class Fused(nn.Module):
+        def __init__(self,c):
+            super().__init__(); self.core=CompressedSparseContextAttention(c)
+            self.hca_bias=nn.Parameter(torch.zeros(c.hca_compress_rate,c.head_dim))
+            self.hca_kv=nn.Linear(c.hidden_size,c.head_dim,bias=False)
+            self.hca_gate=nn.Linear(c.hidden_size,c.head_dim,bias=False)
+            self.hca_norm=copy.deepcopy(self.core.kv_norm)
+        def rope(self,x,pos,inverse=False):
+            r=self.core.config.partial_rotary_dim
+            freq=pos.float()[:,None]*self.core.rotary.inv_freq.float()[None,:]
+            while freq.ndim<x.ndim-1: freq=freq.unsqueeze(-2)
+            a,b=x[...,-r::2],x[...,-r+1::2]
+            co=freq.cos().to(x.dtype); si=freq.sin().to(x.dtype)*(-1 if inverse else 1)
+            return torch.cat((x[...,:-r],torch.stack((a*co-b*si,b*co+a*si),-1).flatten(-2)),dim=-1)
+        def overlap(self,x,kvproj,gateproj,bias,norm,dim,rate,*,boundary=False):
+            b,t,_=x.shape; n=t//rate; x=x[:,:n*rate]
+            kv=kvproj(x).reshape(b,n,rate,2*dim); gate=gateproj(x).reshape(b,n,rate,2*dim)+bias
+            k0,k1=kv.split(dim,-1); g0,g1=gate.split(dim,-1)
+            k=torch.cat((torch.cat((torch.zeros_like(k0[:,:1]),k0[:,:-1]),1),k1),2)
+            g=torch.cat((torch.cat((torch.full_like(g0[:,:1],float('-inf')),g0[:,:-1]),1),g1),2)
+            summary=norm((k*g.float().softmax(2).to(k.dtype)).sum(2))
+            if boundary:
+                return summary,k0[:,-1] if n else None,g0[:,-1] if n else None
+            return summary
+        def overlap_memory(self,x,kvproj,gateproj,bias,norm,dim,rate,pos,cache=None):
+            n=x.shape[1]//rate
+            if cache is None:
+                return self.rope(self.overlap(x,kvproj,gateproj,bias,norm,dim,rate),pos[::rate][:n])
+            summary,prev_k,prev_g=self.overlap(x,kvproj,gateproj,bias,norm,dim,rate,boundary=True)
+            summary=self.rope(summary,pos[::rate][:n])
+            tail=x[:,n*rate:]
+            cache.seed(summary,kvproj(tail) if tail.shape[1] else None,gateproj(tail) if tail.shape[1] else None,prev_k,prev_g)
+            return summary
+        def forward(self,x,query,target,retrieval,*,cache=None):
+            c=self.core; z=c.config; b,t,_=x.shape; pos=torch.arange(t,device=x.device); batch=torch.arange(b,device=x.device)
+            r=z.csa_compress_rate; h=z.hca_compress_rate
+            if cache is not None and (self.training or b!=1 or cache.pos or t>cache.capacity):
+                raise ValueError('invalid full-prefix cache seed')
+            qr=c.q_a_norm(c.q_a_proj(x)); q=c.q_b_proj(qr).reshape(b,t,z.num_attention_heads,z.head_dim)
+            if z.normalize_query_output:q=c.q_b_norm(q)
+            q=self.rope(q,pos); local=self.rope(c.kv_norm(c.kv_proj(x)),pos)
+            assert not z.direct_token_indexer and not z.normalize_candidate_nonrotary_only
+            csa=self.overlap_memory(x,c.compressor_kv_proj,c.compressor_gate_proj,c.compressor_position_bias,c.compressor_kv_norm,z.head_dim,r,pos,cache.csa if cache is not None else None)
+            ik=self.overlap_memory(x,c.index_kv_proj,c.index_gate_proj,c.index_position_bias,c.index_kv_norm,z.index_head_dim,r,pos,cache.index if cache is not None else None)
+            iq=self.rope(c.index_q_proj(qr).reshape(b,t,z.index_n_heads,z.index_head_dim),pos)
+            iw=c.index_weight_proj(x).float()*z.index_n_heads**-0.5
+            hx=x[:,:t//h*h]; hk=self.hca_kv(hx).reshape(b,t//h,h,z.head_dim); hg=self.hca_gate(hx).reshape_as(hk)+self.hca_bias
+            hca=self.rope(self.hca_norm((hk*hg.float().softmax(2).to(hk.dtype)).sum(2)),pos[::h][:t//h])
+            if cache is not None:
+                keep=min(t,cache.window)
+                cache.local.index_copy_(1,pos[-keep:]%cache.window,local[:,-keep:])
+                tail=x[:,t//h*h:]
+                cache.hca.seed(hca,self.hca_kv(tail) if tail.shape[1] else None,self.hca_gate(tail) if tail.shape[1] else None)
+            kpos=torch.arange(ik.shape[1],device=x.device); hpos=torch.arange(hca.shape[1],device=x.device)
+            def index(qx,wx,qp):
+                s=F.relu(fp32_einsum('bqhd,bkd->bqhk',qx,ik))*z.index_head_dim**-0.5
+                return (s*wx.unsqueeze(-1)).sum(2).masked_fill(kpos[None,None,:]>=(qp+1)//r,-1e4 if self.training else float('-inf'))
+            if self.training:
+                scores=index(iq[batch,query][:,None],iw[batch,query][:,None],query[:,None,None]).squeeze(1)
+                aux=F.cross_entropy(scores,target,reduction='none')*retrieval
+            else:
+                aux=x.new_zeros(b,dtype=torch.float32)
+            out=[]
+            for start in range(0,t,128):
+                end=min(t,start+128); p=pos[start:end]; qc=q[:,start:end]; n=end-start
+                scores=index(iq[:,start:end],iw[:,start:end],p[None,:,None]); k=min(z.index_topk,ik.shape[1]); top=scores.topk(k,dim=-1).indices if self.training else stable_topk(scores,k)
+                valid=top<(p[None,:,None]+1)//r; selected=csa[batch[:,None,None],top]
+                lo=max(0,start-z.sliding_window+1); keys=local[:,lo:end]; lp=pos[lo:end]
+                lm=(lp[None,:]<=p[:,None])&(lp[None,:]>p[:,None]-z.sliding_window)
+                sl=fp32_einsum('bqhd,bkd->bqhk',qc,keys)*c.scale
+                sc=fp32_einsum('bqhd,bqkd->bqhk',qc,selected)*c.scale
+                sh=fp32_einsum('bqhd,bkd->bqhk',qc,hca)*c.scale
+                sl=sl.masked_fill(~lm[None,:,None,:],float('-inf')); sc=sc.masked_fill(~valid[:,:,None,:],float('-inf'))
+                sh=sh.masked_fill(hpos[None,None,None,:]>=(p[None,:,None,None]+1)//h,float('-inf'))
+                logits=torch.cat((sl,sc,sh,c.sinks.float()[None,None,:,None].expand(b,n,-1,1)),dim=-1)
+                w=logits.float().softmax(-1).to(keys.dtype); wl,wc,wh,_=w.split((keys.shape[1],selected.shape[2],hca.shape[1],1),-1)
+                out.append((fp32_einsum('bqhk,bkd->bqhd',wl,keys)+fp32_einsum('bqhk,bqkd->bqhd',wc,selected)+fp32_einsum('bqhk,bkd->bqhd',wh,hca)).to(keys.dtype))
+            y=self.rope(torch.cat(out,1),pos,inverse=True).reshape(b*t,z.num_attention_heads,z.head_dim)
+            return c.output(y).reshape(b,t,-1),aux
+    class Block(nn.Module):
+        def __init__(self,i):
+            super().__init__(); self.i=i; p=f'backbone.layers.{i-1}.'
+            for k in ('norm.weight','norm2.weight','mlp.fc1.weight','mlp.fc2.weight'):
+                if packed and k.startswith('mlp.'):
+                    setattr(self,k.replace('.weight','_int8').replace('.','_'),qcpu.linear(base[p+k]))
+                else: self.register_buffer(k.replace('.','_'),base[p+k].to(device=device,dtype=dtype),persistent=False)
+            if i in LAYERS:
+                a=acfg[i]; assert isinstance(a,dict)
+                self.mixer=Fused(CompressedContextConfig(**a)); self.mixer.load_state_dict(att[i],strict=True); self.mixer.to(device=device,dtype=torch.float32)
+            else:
+                s=fcfg['ssm_cfg']; self.mixer=Mamba3CPU(CPUConfig(d_model=fcfg['d_model'],num_layers=24,d_state=s['d_state'],headdim=s['headdim'],mimo_rank=s['mimo_rank'],expand=s['expand'],rope_fraction=s['rope_fraction'],chunk_size=8,outproj_norm=s['is_outproj_norm']),layer_idx=i-1,dtype=dtype,device='cpu')
+                self.mixer.core.load_state_dict({k[len(p+'mixer.'):]:v for k,v in base.items() if k.startswith(p+'mixer.')},strict=True)
+                self.mixer.requires_grad_(False).to(device)
+                if packed: qcpu.quantize_mamba(self.mixer)
+        def forward(self,res,query,target,retrieval):
+            x=F.rms_norm(res.to(dtype),(fcfg['d_model'],),self.norm_weight,eps=1e-5)
+            if self.i in LAYERS:
+                y,aux=self.mixer(x,query,target,retrieval)
+            else:
+                st=CPUMamba3State.create(x.shape[0],self.mixer.config,device=x.device,kv_dtype=x.dtype); ys=[]
+                # Projection and SSD are bounded to 8-token chunks, not a token-wise recurrence.
+                with torch.autocast(device_type=device.type,enabled=False):
+                    for piece in x.split(8,dim=1):
+                        y,st=parallel_prefill(self.mixer,piece,st,chunk_size=8); ys.append(y)
+                y=torch.cat(ys,1); aux=x.new_zeros(x.shape[0],dtype=torch.float32)
+            res=res+y.float(); z=F.rms_norm(res.to(dtype),(fcfg['d_model'],),self.norm2_weight,eps=1e-5)
+            a,g=F.linear(z,self.mlp_fc1_weight).chunk(2,-1)
+            return res+F.linear(a*F.silu(g),self.mlp_fc2_weight).float(),aux
+    class Model(nn.Module):
+        def __init__(self):
+            super().__init__(); self.blocks=nn.ModuleList([Block(i) for i in range(1,25)])
+            self.vocab_size=fcfg['vocab_size']; self.hidden_size=fcfg['d_model']; self.packed_int8=packed
+            if packed: self.embedding_int8=qcpu.embedding(base['backbone.embedding.weight'])
+            else: self.register_buffer('embedding',base['backbone.embedding.weight'].to(device=device,dtype=dtype),persistent=False)
+            self.register_buffer('final_norm',base['backbone.norm_f.weight'].to(device=device,dtype=dtype),persistent=False)
+            head=base.get('lm_head.weight',base['backbone.embedding.weight'])
+            emb=base['backbone.embedding.weight']
+            tied=(head.shape==emb.shape and head.stride()==emb.stride() and head.data_ptr()==emb.data_ptr())
+            if packed: self.head_int8=qcpu.linear(head)
+            else: self.register_buffer('head',self.embedding if tied else head.to(device=device,dtype=dtype),persistent=False)
+        def forward(self,ids,query,target,retrieval):
+            x=F.embedding(ids,self.embedding).float(); aux=x.new_zeros(ids.shape[0])
+            for block in self.blocks:
+                x,a=(recompute(block,x,query,target,retrieval,use_reentrant=False) if self.training else block(x,query,target,retrieval)); aux=aux+a.float()
+            return F.rms_norm(x.to(dtype),(fcfg['d_model'],),self.final_norm,eps=1e-5),aux/6
+        def attention(self):
+            from .training import cpu
+            return {str(i):cpu(self.blocks[i-1].mixer.state_dict()) for i in LAYERS}
+    model=Model(); assert sum(p.numel() for p in model.parameters() if p.requires_grad)==48_973_920,'Trainable parameter count differs from original IQ'
+    del base
+    # Compile tensor contractions, not a giant unrolled sequence/optimizer graph.
+    return model,tokenizer,cfg,MODEL_ARTIFACTS
+
+# Original recovered trainer Fused.forward (no changes to its operations).
+def forward(self,x,query,target,retrieval):
+    c=self.core; z=c.config; b,t,_=x.shape; pos=torch.arange(t,device=x.device); batch=torch.arange(b,device=x.device)
+    r=z.csa_compress_rate; h=z.hca_compress_rate
+    qr=c.q_a_norm(c.q_a_proj(x)); q=c.q_b_proj(qr).reshape(b,t,z.num_attention_heads,z.head_dim)
+    if z.normalize_query_output:q=c.q_b_norm(q)
+    q=self.rope(q,pos); local=self.rope(c.kv_norm(c.kv_proj(x)),pos)
+    assert not z.direct_token_indexer and not z.normalize_candidate_nonrotary_only
+    csa=self.rope(self.overlap(x,c.compressor_kv_proj,c.compressor_gate_proj,c.compressor_position_bias,c.compressor_kv_norm,z.head_dim,r),pos[::r][:t//r])
+    ik=self.rope(self.overlap(x,c.index_kv_proj,c.index_gate_proj,c.index_position_bias,c.index_kv_norm,z.index_head_dim,r),pos[::r][:t//r])
+    iq=self.rope(c.index_q_proj(qr).reshape(b,t,z.index_n_heads,z.index_head_dim),pos)
+    iw=c.index_weight_proj(x).float()*z.index_n_heads**-0.5
+    hx=x[:,:t//h*h]; hk=self.hca_kv(hx).reshape(b,t//h,h,z.head_dim); hg=self.hca_gate(hx).reshape_as(hk)+self.hca_bias
+    hca=self.rope(self.hca_norm((hk*hg.float().softmax(2).to(hk.dtype)).sum(2)),pos[::h][:t//h])
+    kpos=torch.arange(ik.shape[1],device=x.device); hpos=torch.arange(hca.shape[1],device=x.device)
+    def index(qx,wx,qp):
+        s=F.relu(torch.einsum('bqhd,bkd->bqhk',qx.float(),ik.float()))*z.index_head_dim**-0.5
+        return (s*wx.unsqueeze(-1)).sum(2).masked_fill(kpos[None,None,:]>=(qp+1)//r,-1e4)
+    scores=index(iq[batch,query][:,None],iw[batch,query][:,None],query[:,None,None]).squeeze(1)
+    aux=F.cross_entropy(scores,target,reduction='none')*retrieval
+    out=[]
+    for start in range(0,t,128):
+        end=min(t,start+128); p=pos[start:end]; qc=q[:,start:end]; n=end-start
+        scores=index(iq[:,start:end],iw[:,start:end],p[None,:,None]); top=scores.topk(min(z.index_topk,ik.shape[1]),dim=-1).indices
+        valid=top<(p[None,:,None]+1)//r; selected=csa[batch[:,None,None],top]
+        lo=max(0,start-z.sliding_window+1); keys=local[:,lo:end]; lp=pos[lo:end]
+        lm=(lp[None,:]<=p[:,None])&(lp[None,:]>p[:,None]-z.sliding_window)
+        sl=torch.einsum('bqhd,bkd->bqhk',qc.float(),keys.float())*c.scale
+        sc=torch.einsum('bqhd,bqkd->bqhk',qc.float(),selected.float())*c.scale
+        sh=torch.einsum('bqhd,bkd->bqhk',qc.float(),hca.float())*c.scale
+        sl=sl.masked_fill(~lm[None,:,None,:],float('-inf')); sc=sc.masked_fill(~valid[:,:,None,:],float('-inf'))
+        sh=sh.masked_fill(hpos[None,None,None,:]>=(p[None,:,None,None]+1)//h,float('-inf'))
+        logits=torch.cat((sl,sc,sh,c.sinks.float()[None,None,:,None].expand(b,n,-1,1)),dim=-1)
+        w=logits.float().softmax(-1).to(keys.dtype); wl,wc,wh,_=w.split((keys.shape[1],selected.shape[2],hca.shape[1],1),-1)
+        out.append(torch.einsum('bqhk,bkd->bqhd',wl,keys)+torch.einsum('bqhk,bqkd->bqhd',wc,selected)+torch.einsum('bqhk,bkd->bqhd',wh,hca))
+    y=self.rope(torch.cat(out,1),pos,inverse=True).reshape(b*t,z.num_attention_heads,z.head_dim)
+    return c.output(y).reshape(b,t,-1),aux
+original_attention_forward = forward
+del forward
+ORIGINAL_ATTENTION_SHA = '059c49e093537b7a3596a4a0d5aa3d199b04d3cba9ec89df6e653f961faf1fec'
+

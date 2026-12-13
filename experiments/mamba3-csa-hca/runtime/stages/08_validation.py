@@ -1,0 +1,336 @@
+begin_cell("validation")
+if SETTINGS.mode=='inference' and TARGET!='cpu_int8':
+    import gc, statistics, dataclasses, marshal, inspect
+    PARITY_RECORD=None
+    # Invalidate disk and memory evidence before any new attempt, including failures before validation.
+    for stale in ('parity.json','result.json','benchmark.json','layer-trace.jsonl'):
+        (WORK/stale).unlink(missing_ok=True)
+    status('validating')
+    with stage('inference_input_validation'):
+        TRAINED_CONTEXT=trained_context(manifest['step'])
+        MAX_CONTEXT=min(TRAINED_CONTEXT,min(b.mixer.core.config.max_position_embeddings for b in model.blocks if b.i in LAYERS))
+        ids=tokenizer.encode(PROMPT,add_special_tokens=True)
+        if not ids or MAX_NEW_TOKENS<=0 or len(ids)+MAX_NEW_TOKENS>MAX_CONTEXT:
+            raise ValueError(f'Invalid prompt/generation budget: prompt={len(ids)}, new={MAX_NEW_TOKENS}, context={MAX_CONTEXT}')
+        if model.training: raise RuntimeError('Inference requires eval mode')
+        policy=SETTINGS.inference_policy(TARGET)
+        event('inference.policy',**policy)
+
+    def make_session(capacity,trace=None):
+        # Use the same allocation bucket for all sessions; avoid specializing on prompt length.
+        alloc=MAX_CONTEXT if TARGET=='tpu' else capacity
+        estimate=memory_admission(model,alloc,dtype,LAYERS)
+        free,total=acc.info()
+        if estimate['additional_bytes']>free: raise MemoryError(f'Admission refused: {estimate}, free={free}')
+        event('memory.admission',**estimate,free_bytes=free,total_bytes=total)
+        return IQSession(model,capacity,device,dtype,parallel_prefill,CPUMamba3State,LAYERS,trace=trace,static_decode=TARGET=='tpu',cache_capacity=alloc,ssd_chunk_fn=parallel_chunk,**policy)
+
+    def memory_admission(model,capacity,dtype,attention_layers):
+        # Analytic *estimate*, not a compiler workspace bound. Resident weights already reflected in free bytes.
+        weights=sum(t.numel()*t.element_size() for t in list(model.parameters())+list(model.buffers()))
+        cache=cache_budget(model,capacity,dtype,attention_layers)
+        # Full-prefix reference indexer scores can dominate peak memory. Include score and weighted buffers,
+        # selected values, residual/MLP, SSD chunks, and an explicit reserve for compiler/runtime workspace.
+        work=0
+        for b in model.blocks:
+            if b.i in attention_layers:
+                z=b.mixer.core.config; k=capacity//z.csa_compress_rate; h=capacity//z.hca_compress_rate; q=min(128,capacity)
+                work=max(work,4*(4*q*z.index_n_heads*k+4*q*z.num_attention_heads*(k+h+z.sliding_window)+2*q*min(k,z.index_topk)*z.head_dim+12*capacity*z.hidden_size))
+            else:
+                c=b.mixer.config; tile=min(capacity,policy["prefill_tile_tokens"]); scan=min(tile,policy["ssd_chunk_tokens"])
+                # Bound projected q/k, rotary, MIMO intermediates, and tile outputs in addition to the old SSD estimate.
+                work=max(work,4*(8*c.nheads*c.headdim*c.d_state+8*c.nheads*scan*c.mimo_rank*c.d_state+8*c.nheads*(scan*c.mimo_rank)**2+8*c.nheads*scan*c.mimo_rank*(c.d_state+c.headdim)+12*capacity*c.d_model+tile*c.nheads*c.mimo_rank*(8*c.d_state+8*c.headdim)))
+            work=max(work,4*capacity*(b.mlp_fc1_weight.shape[0]+b.mlp_fc2_weight.shape[0])*3)
+        return {'resident_weight_logical_bytes':weights,'persistent_cache_bytes':cache,'estimated_workspace_bytes':work,'reserve_bytes':MEMORY_RESERVE_BYTES,'additional_bytes':cache+work+MEMORY_RESERVE_BYTES}
+
+    @torch.inference_mode()
+    def reference_logits(tokens, original=False):
+        # Full-prefix replay; original attention function is verbatim from the trainer.
+        # Training-only gradient recomputation is deliberately excluded from both baselines.
+        with precision_scope(device), torch.autocast(device_type=device.type,dtype=dtype):
+            inp=torch.tensor([tokens],device=device,dtype=torch.long)
+            query=torch.tensor([len(tokens)-1],device=device); target=torch.zeros(1,device=device,dtype=torch.long); retrieval=torch.zeros(1,device=device)
+            if not original:
+                hidden,_=model(inp,query,target,retrieval)
+            else:
+                hidden=F.embedding(inp,model.embedding).float()
+                for block in model.blocks:
+                    if block.i not in LAYERS:
+                        hidden,_=block(hidden,query,target,retrieval)
+                        continue
+                    z=F.rms_norm(hidden.to(dtype),(model.embedding.shape[1],),block.norm_weight,eps=1e-5)
+                    y,_=original_attention_forward(block.mixer,z,query,target,retrieval)
+                    hidden=hidden+y.float()
+                    z=F.rms_norm(hidden.to(dtype),(model.embedding.shape[1],),block.norm2_weight,eps=1e-5)
+                    a,g=F.linear(z,block.mlp_fc1_weight).chunk(2,-1)
+                    hidden=hidden+F.linear(a*F.silu(g),block.mlp_fc2_weight).float()
+                hidden=F.rms_norm(hidden.to(dtype),(model.embedding.shape[1],),model.final_norm,eps=1e-5)
+            return F.linear(hidden[:,-1],model.head).float().squeeze(0)
+
+    def check_close(label,actual,expected,top=False):
+        a,b=actual.float(),expected.float(); delta=a-b
+        finite=torch.isfinite(a).all() & torch.isfinite(b).all()
+        close=(delta.abs()<=PARITY_ATOL+PARITY_RTOL*b.abs()).all()
+        agree=(a.argmax()==b.argmax()) if top else torch.ones((),device=a.device,dtype=torch.bool)
+        # One host transfer for the result and numerical metrics.
+        f,c,g,max_abs,rms=torch.stack((finite.float(),close.float(),agree.float(),delta.abs().max(),delta.square().mean().sqrt())).cpu().tolist()
+        passed=bool(f and c and g)
+        event('parity',test=label,max_abs=max_abs,rms=rms,finite=bool(f),top1=bool(g) if top else None,passed=passed,atol=PARITY_ATOL,rtol=PARITY_RTOL)
+        if not passed: raise AssertionError(label+' parity failed; generation is blocked')
+
+    def reference_with_recurrent_inputs(prefix):
+        """Capture only the final-token tensors from the independent full-prefix oracle."""
+        inputs={}; outputs={}; handles=[]
+        def capture(block,args,out):
+            inputs[block.i]=args[0][:,-1:].detach().clone()
+            outputs[block.i]=out[0][:,-1:].detach().clone()
+        try:
+            for block in model.blocks:
+                if block.i not in LAYERS:
+                    handles.append(block.register_forward_hook(capture))
+            expected=reference_logits(prefix)
+        finally:
+            for handle in handles: handle.remove()
+        return expected,inputs,outputs
+
+    def qualify_recurrent_decode(session, inputs, outputs):
+        """Compare actual production blocks on identical real cache and input tensors."""
+        with torch.inference_mode(), eager_scope(device,policy['deferred_fusion']), precision_scope(device), torch.autocast(device_type=device.type,dtype=dtype):
+            for block in model.blocks:
+                if block.i in LAYERS: continue
+                state=session.states[block.i]
+                eager_state=state.clone_state(); production_state=state.clone_state()
+                step=session.mamba_steps[block.i]
+                eager=dense_mamba_decode(block,inputs[block.i],eager_state,step,dtype)
+                production=session.mamba_decode(block,inputs[block.i],production_state,step,dtype)
+                check_close(f'production_mimo_{block.i}_output',production,eager)
+                for key in ('angle','ssm','k','v'):
+                    check_close(f'production_mimo_{block.i}_{key}',getattr(production_state,key),getattr(eager_state,key))
+                check_close(f'production_mimo_{block.i}_reference_block',production,outputs[block.i])
+
+    # Wall time is portable and includes dispatch/compilation. Device event time is CUDA-only.
+    class Timer:
+        def run(self,fn):
+            acc.sync(); t=time.perf_counter(); out=fn(); acc.sync(); ms=(time.perf_counter()-t)*1000
+            return out,ms,ms
+
+    def qualified_functions():
+        funcs=[store_recurrent_state,dense_mamba_decode,dense_attention_decode,stop_token_ids,verified_trajectory,AttentionCache.advance,residual_mlp,prefill_recurrent,select_token,fixed_ssd_chunk,parallel_chunk,parallel_prefill,recurrent_step,fp32_einsum,CompressorCache.seed,AttentionCache.prefill,stable_topk,CompressorCache.__init__,CompressorCache.append,AttentionCache.__init__,AttentionCache.forward,IQSession.__init__,IQSession.run,AttentionCache.static_decode,AttentionCache.decode,CompressorCache.static_append,memory_admission,reference_logits,original_attention_forward,check_close,reference_with_recurrent_inputs,qualify_recurrent_decode,type(model).forward,type(model.blocks[0]).forward]
+        funcs.extend(f for b in model.blocks if b.i in LAYERS for f in (type(b.mixer).forward,type(b.mixer).rope,type(b.mixer).overlap,type(b.mixer).overlap_memory))
+        funcs.extend(type(b.mixer.core).step for b in model.blocks if b.i not in LAYERS)
+        return funcs
+
+    def fingerprint():
+        # Bind verification to this live model, tensor mutations, config, code, and runtime.
+        def tensor_identity(t):
+            try: v=t._version
+            except RuntimeError: v=None
+            return [id(t),v,list(t.shape),str(t.dtype),str(t.device)]
+        funcs=qualified_functions()
+        return hashlib.sha256(json.dumps({'manifest':manifest['training_sha256'],'revision':REV,'source':ORIGINAL_ATTENTION_SHA,'functions':[hashlib.sha256(marshal.dumps(inspect.unwrap(f).__code__)).hexdigest() for f in funcs], 'model_id':id(model),'tensors':[tensor_identity(t) for t in list(model.parameters())+list(model.buffers())], 'config':cfg,'attention_config':[dataclasses.asdict(b.mixer.core.config) for b in model.blocks if b.i in LAYERS], 'prompt':PROMPT,'ids':list(ids),'retokenized':tokenizer.encode(PROMPT,add_special_tokens=True),'training_mode':model.training,'tokenizer_id':id(tokenizer),'max_new':MAX_NEW_TOKENS,'context':MAX_CONTEXT,'dtype':str(dtype),'device':str(device),'hardware':acc.identity(),'run_id':RUN_ID,'source_digest':source_digest(),'model_artifacts':MODEL_ARTIFACTS,'environment':hashlib.sha256((WORK/'environment-lock.txt').read_bytes()).hexdigest(),'inference_policy':SETTINGS.inference_policy(TARGET),'stop_ids':sorted(stop_token_ids(tokenizer)),'profile_tpu':PROFILE_TPU,'full_context':FULL_CONTEXT_TEST,'memory_reserve':MEMORY_RESERVE_BYTES,'min_speedup':MIN_WARM_SPEEDUP,'tolerances':[PARITY_ATOL,PARITY_RTOL]},sort_keys=True,default=str).encode()).hexdigest()
+
+    from iq_runtime.persistence import identity,qualification_valid,stable_code_hash
+    PORTABLE_KEY=identity({'schema':1,'checkpoint':manifest['training_sha256'],'source':SOURCE_DIGEST,'modules':MODULE_HASHES,'notebook':NOTEBOOK_EXECUTION_HASH,'live_code':stable_code_hash(qualified_functions()),'model':MODEL_ARTIFACTS,'config':cfg,'attention_config':[dataclasses.asdict(b.mixer.core.config) for b in model.blocks if b.i in LAYERS],'hardware':acc.identity(),'environment':hashlib.sha256((WORK/'environment-lock.txt').read_bytes()).hexdigest(),'compiler_key':COMPILER_KEY,'policy':policy,'ids':ids,'stop':sorted(stop_token_ids(tokenizer)),'max_new':MAX_NEW_TOKENS,'context':MAX_CONTEXT,'full_context':FULL_CONTEXT_TEST,'tolerances':[PARITY_ATOL,PARITY_RTOL]})
+    SESSION_KEY=identity({'qualification':PORTABLE_KEY,'session':SETTINGS.inference_session})
+    REQUEST_KEY=identity({'checkpoint':manifest['training_sha256'],'model':MODEL_ARTIFACTS,'ids':ids,'stop':sorted(stop_token_ids(tokenizer)),'max_new':MAX_NEW_TOKENS,'session':SETTINGS.inference_session,'schema':1})
+    record=None
+    if DURABLE is not None and SETTINGS.persist_inference and SETTINGS.reuse_qualification:
+        with stage('qualification_recovery'):
+            saved=DURABLE.latest('qualification',PORTABLE_KEY,16*1024**2)
+            if saved:
+                recovered=json.loads(DURABLE.fetch(saved,WORK/'recovered-parity.json').read_bytes())
+                if not qualification_valid(recovered,PORTABLE_KEY,MAX_NEW_TOKENS,stop_token_ids(tokenizer),MAX_CONTEXT,FULL_CONTEXT_TEST,len(tokenizer)):
+                    raise RuntimeError('Saved qualification evidence failed compatibility checks')
+                probe=make_session(len(ids)+MAX_NEW_TOKENS)
+                try:
+                    candidate=probe.run(ids); expected=reference_logits(ids)
+                    check_close('recovered_qualification_live_prefill',candidate,expected,top=True)
+                    if int(expected.argmax().item())!=recovered['verified_ids'][0]: raise RuntimeError('Saved qualification first token changed')
+                finally: probe.close()
+                record=dict(recovered,source_run_id=recovered.get('source_run_id',recovered['run_id']),run_id=RUN_ID,fingerprint=fingerprint(),qualification_reused=True)
+                event('qualification.reused',key=PORTABLE_KEY,source_run_id=record['source_run_id'])
+    recovered_phases=[]
+    def recover_phase(name):
+        if DURABLE is None or not SETTINGS.persist_inference or not SETTINGS.reuse_qualification: return None
+        key=identity({'qualification':PORTABLE_KEY,'phase':name})
+        with stage('recover_'+name):
+            saved=DURABLE.latest('qualification_phase',key,1024**2)
+            if not saved: return None
+            data=json.loads(DURABLE.fetch(saved,WORK/('recovered-'+name+'.json')).read_bytes())
+            if data.get('schema')!=1 or data.get('key')!=key or data.get('phase')!=name or data.get('passed') is not True: raise RuntimeError('Invalid recovered phase evidence')
+            if name=='context' and (not isinstance(data.get('context'),dict) or data['context'].get('context')!=MAX_CONTEXT or data['context'].get('passed') is not True): raise RuntimeError('Invalid recovered trained-context evidence')
+            if not recovered_phases:
+                probe=make_session(len(ids)+MAX_NEW_TOKENS)
+                try: check_close('phase_recovery_live_prefill',probe.run(ids),reference_logits(ids),top=True)
+                finally: probe.close()
+            recovered_phases.append(name)
+            event('qualification.phase_reused',phase=name,source_run_id=data['run_id'])
+            return data
+    def commit_phase(name,context=None):
+        if DURABLE is None or not SETTINGS.persist_inference: return
+        key=identity({'qualification':PORTABLE_KEY,'phase':name})
+        path=WORK/('phase-'+name+'.json')
+        atomic_json(path,{'schema':1,'key':key,'phase':name,'passed':True,'context':context,'run_id':RUN_ID})
+        with stage('commit_'+name): DURABLE.publish('qualification_phase',key,int(time.time()),path,{'run_id':RUN_ID,'phase':name})
+        persist_compiler(name); persist_evidence(name)
+    if record is None:
+        if recover_phase('mimo') is None:
+            with stage('mimo_independent_recurrence'), torch.inference_mode(), precision_scope(device), torch.autocast(device_type=device.type,enabled=False):
+                rng=torch.Generator(device="cpu").manual_seed(123)
+                for b in model.blocks:
+                    if b.i in LAYERS: continue
+                    m=b.mixer; c=m.config
+                    x=torch.randn((1,17,c.d_model),generator=rng,device="cpu",dtype=torch.float32).to(device=device,dtype=dtype)*0.25
+                    initial=CPUMamba3State.create(1,c,device=device,kv_dtype=dtype)
+                    expected,st=parallel_prefill(m,x,initial,chunk_size=8)
+                    actual=[]; recurrent=CPUMamba3State.create(1,c,device=device,kv_dtype=dtype)
+                    for piece in x.split(1,dim=1):
+                        y,recurrent=recurrent_step(m,piece,recurrent); actual.append(y)
+                    check_close(f'mimo_{b.i}_outputs',torch.cat(actual,1),expected)
+                    for key in ('angle','ssm','k','v'): check_close(f'mimo_{b.i}_{key}',getattr(recurrent,key),getattr(st,key))
+                    if TARGET=='tpu':
+                        # Transfer one mixer at a time, compare on CPU using FP32 recurrence from pinned source.
+                        cpu_m=Mamba3CPU(c,layer_idx=m.layer_idx,dtype=torch.float32,device='cpu')
+                        cpu_m.load_state_dict({k:v.detach().cpu().float() for k,v in m.state_dict().items()},strict=True); cpu_m.eval()
+                        cx=x.cpu().float(); cst=CPUMamba3State.create(1,c,device='cpu',kv_dtype=torch.float32)
+                        cpu_out,cst=cpu_m.prefill(cx,cst)
+                        check_close(f'mimo_{b.i}_cpu_fp32',torch.cat(actual,1).cpu(),cpu_out)
+                        for key in ('angle','ssm','k','v'): check_close(f'mimo_{b.i}_cpu_fp32_{key}',getattr(recurrent,key).cpu(),getattr(cst,key))
+                        del cpu_m,cx,cst,cpu_out
+                    del x,expected,st,initial,recurrent,actual,y
+
+            commit_phase('mimo')
+        if recover_phase('attention') is None:
+            with stage('attention_boundary_parity'), torch.inference_mode(), precision_scope(device), torch.autocast(device_type=device.type,dtype=dtype):
+                rng=torch.Generator(device="cpu").manual_seed(456)
+                for b in model.blocks:
+                    if b.i not in LAYERS: continue
+                    m=b.mixer; z=m.core.config
+                    length=max(z.sliding_window,z.hca_compress_rate,z.csa_compress_rate)+2
+                    assert length<=MAX_CONTEXT,'boundary fixture exceeds trained context'
+                    x=torch.randn((1,length,z.hidden_size),generator=rng,device="cpu",dtype=torch.float32).to(device=device,dtype=dtype)*0.25
+                    q=torch.tensor([length-1],device=device); target=torch.zeros(1,device=device,dtype=torch.long); retrieval=torch.zeros(1,device=device)
+                    expected,_=m(x,q,target,retrieval)
+                    original,_=original_attention_forward(m,x,q,target,retrieval)
+                    check_close(f'attention_{b.i}_original_policy',expected,original)
+                    del original
+                    if TARGET=='tpu':
+                        cpu_m=type(m)(z).to('cpu',dtype=torch.float32)
+                        cpu_m.load_state_dict({k:v.detach().cpu().float() for k,v in m.state_dict().items()},strict=True); cpu_m.eval()
+                        cpu_expected,_=cpu_m(x.cpu().float(),q.cpu(),target.cpu(),retrieval.cpu())
+                        check_close(f'attention_{b.i}_cpu_fp32',expected.cpu(),cpu_expected)
+                        del cpu_m,cpu_expected
+                    def check_boundary(tag):
+                        expected,_=m(x,q,target,retrieval)
+                        cache=AttentionCache(m,length,device,dtype); out=[]; before=cache.bytes()
+                        for piece in x[:,:-2].split(min(127,z.sliding_window),dim=1): out.append(cache.forward(m,piece))
+                        for piece in x[:,-2:].split(1,dim=1): out.append(cache.decode(m,piece) if TARGET=="tpu" else cache.forward(m,piece))
+                        check_close(f'attention_{b.i}_{tag}',torch.cat(out,1),expected)
+                        assert cache.bytes()==before and cache.pos==length
+                        assert cache.csa.count==length//z.csa_compress_rate and cache.hca.count==length//z.hca_compress_rate
+                        # Causality: compare an early prefix against its outputs in the full sequence.
+                        shorter=min(length-1,z.csa_compress_rate+1)
+                        partial=AttentionCache(m,length,device,dtype)
+                        prefix=torch.cat([partial.forward(m,p) for p in x[:,:shorter].split(min(127,z.sliding_window),dim=1)],1)
+                        check_close(f'attention_{b.i}_{tag}_causal',prefix,torch.cat(out,1)[:,:shorter])
+                    check_boundary('boundary')
+                    # Exercise active sparse selection without exceeding the checkpoint's trained context.
+                    # Temporary fixture config only; restore original config even if a test fails.
+                    if length//z.csa_compress_rate>2:
+                        try:
+                            m.core.config=dataclasses.replace(z,index_topk=2)
+                            check_boundary('forced_sparse_top2')
+                        finally: m.core.config=z
+                    del expected,x
+                # Independently check the bounded selection against a full stable sort on adversarial ties.
+                a=torch.tensor([[3.,3.,3.,2.,1.,-float('inf')],[0.,1.,2.,2.,2.,-float('inf')]],device=device)
+                assert torch.equal(stable_topk(a,2),a.argsort(dim=-1,descending=True,stable=True)[...,:2])
+                assert stable_topk(a,0).shape[-1]==0
+                event('selection.fixture.ok',forced_sparse=True)
+
+            commit_phase('attention')
+        # Single trained-context qualification. A deterministic text prefix fills the context; the real prompt is unchanged for generation.
+        context_record=None
+        if FULL_CONTEXT_TEST:
+            old_context=recover_phase('context')
+            if old_context is not None: context_record=dict(old_context['context'],historical=True,source_run_id=old_context['run_id'])
+            else:
+                with stage('trained_context_parity'):
+                    seed=tokenizer.encode(' Cache qualification checks causal context and recurrent memory.',add_special_tokens=False)
+                    if not seed: raise RuntimeError('Empty qualification seed')
+                    qlen=MAX_CONTEXT-2
+                    prefix=(list(ids)+seed*((qlen+len(seed)-1)//len(seed)))[:qlen]
+                    session=make_session(MAX_CONTEXT)
+                    try:
+                        timer=Timer(); acc.reset_peak(); cached,first,_=timer.run(lambda:session.run(prefix,check_finite=False))
+                        ref=reference_logits(prefix); check_close('trained_context_prefill',cached,ref,top=True)
+                        tokens=list(prefix); times=[]
+                        for i in range(2):
+                            chosen=int(ref.argmax().cpu().item()); tokens.append(chosen)
+                            if i==0:
+                                (ref,block_inputs,block_outputs),rm,_=timer.run(lambda:reference_with_recurrent_inputs(tokens))
+                                qualify_recurrent_decode(session,block_inputs,block_outputs)
+                                del block_inputs,block_outputs
+                            else:
+                                ref,rm,_=timer.run(lambda:reference_logits(tokens))
+                            cached,cm,_=timer.run(lambda:session.run([chosen],check_finite=False))
+                            check_close(f'trained_context_decode_{i}',cached,ref,top=True); times.append({'cached_ms':cm,'reference_ms':rm,'reference_hooks':i==0})
+                        assert session.pos==MAX_CONTEXT
+                        try: session.run([tokens[-1]])
+                        except ValueError: pass
+                        else: raise AssertionError('trained-context capacity guard failed')
+                        context_record={'context':MAX_CONTEXT,'prefill_tokens':qlen,'decode_steps':2,'prefill_ms':first,'timings':times,'peak_allocated_bytes':acc.peak(),'passed':True}
+                        event('trained_context.complete',**context_record)
+                    finally: session.close()
+                gc.collect()
+
+                commit_phase('context',context_record)
+        with stage('full_trajectory_parity'):
+            gc.collect(); timer=Timer(); test=make_session(len(ids)+MAX_NEW_TOKENS)
+            initial=test.bytes(); tokens=list(ids); verified=[]; timings=[]; original_checks=0
+            stop=stop_token_ids(tokenizer)
+            min_original=max(b.mixer.core.config.csa_compress_rate for b in model.blocks if b.i in LAYERS)
+            try:
+                acc.reset_peak()
+                for i in range(MAX_NEW_TOKENS):
+                    piece=ids if i==0 else [verified[-1]]
+                    cached,cm,cw=timer.run(lambda:test.run(piece,check_finite=False))
+                    expected,rm,rw=timer.run(lambda:reference_logits(tokens))
+                    check_close(f'trajectory_{i:03d}',cached,expected,top=True)
+                    chosen=int(expected.argmax().item())
+                    # Independent unchanged training attention oracle at first eligible and final prefix.
+                    # It has no valid zero-class retrieval CE for prefixes shorter than CSA rate.
+                    if len(tokens)>=min_original and (original_checks==0 or i==MAX_NEW_TOKENS-1 or chosen in stop):
+                        original=reference_logits(tokens,original=True)
+                        check_close(f'training_oracle_{i:03d}',expected,original,top=True)
+                        original_checks+=1; del original
+                    verified.append(chosen); tokens.append(chosen)
+                    variant=('prefill',) if i==0 else tuple((len(tokens)-1)%rate==0 for rate in sorted({v for b in model.blocks if b.i in LAYERS for v in (b.mixer.core.config.csa_compress_rate,b.mixer.core.config.hca_compress_rate)}))
+                    timings.append({'index':i,'prefix_tokens':len(tokens)-1,'variant':variant,'cached_accelerator_wall_ms':cm,'reference_accelerator_wall_ms':rm,'cached_wall_ms':cw,'reference_wall_ms':rw})
+                    assert test.bytes()==initial and test.pos==len(tokens)-1
+                    if chosen in stop: break
+                if not original_checks: event('training_oracle.full_model_skipped',reason='prefix shorter than original retrieval CE minimum; real-layer oracle checks completed')
+                # Explicit capacity rejection and closed-session rejection (no additional forward).
+                test.capacity=test.pos
+                try: test.run([verified[-1]])
+                except ValueError: pass
+                else: raise AssertionError('capacity guard failed')
+            finally: test.close()
+            try: test.run([verified[-1]])
+            except RuntimeError: pass
+            else: raise AssertionError('closed cache accepted input')
+            # Publish only after every check. Never trust an old on-disk record as authority.
+            record={'fingerprint':fingerprint(),'verified_ids':tuple(verified),'timings':timings,'original_checks':original_checks,'mimo_layers':18,'attention_layers':6,'checked_steps':len(verified),'cache_bytes':initial,'peak_allocated_bytes':acc.peak(),'peak_reserved_bytes':acc.peak_reserved(),'trained_context':context_record,'run_id':RUN_ID}
+            atomic_json(WORK/'parity.json',record)
+            event('parity.complete',steps=len(verified),original_full_model_checks=original_checks,context_limit=MAX_CONTEXT,cache_bytes=initial)
+        record.update(portable_key=PORTABLE_KEY,qualification_reused=False,source_run_id=RUN_ID,recovered_phases=recovered_phases)
+    atomic_json(WORK/'parity.json',record)
+    PARITY_RECORD=record
+    status("numerical_gate_passed",fingerprint=record["fingerprint"],trained_context=record['trained_context'],qualification_reused=record['qualification_reused'])
+    if DURABLE is not None and SETTINGS.persist_inference:
+        if not record['qualification_reused']:
+            with stage('qualification_commit'):
+                DURABLE.publish('qualification',PORTABLE_KEY,int(time.time()),WORK/'parity.json',{'run_id':RUN_ID,'full_context':FULL_CONTEXT_TEST})
+        persist_compiler('qualification_complete'); persist_evidence('qualification_complete')
+
+finish_cell('validation')

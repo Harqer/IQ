@@ -1,0 +1,474 @@
+"""Inference-only cache for the recovered IQ schema-10 Fused module.
+Single request, batch=1, fixed capacity, append-only, no speculative rollback.
+No model weights, new learned parameters, or hosted inference dependencies.
+"""
+import torch
+import functools, math
+from torch.nn import functional as F
+from .backend import precision_scope, eager_scope
+
+
+def fp32_einsum(equation, *operands):
+    """Autocast must be disabled, not just float() on operands."""
+    with torch.autocast(device_type=operands[0].device.type, enabled=False):
+        return torch.einsum(equation, *(x.float() for x in operands))
+
+
+def stable_topk(scores, k):
+    """Top-k membership, with lower index winning boundary ties.
+    No full floating-point sort: kth threshold, prefix tie count, index selection.
+    Only the selected k are sorted by score, with ties by position.
+    """
+    if not 0 <= k <= scores.shape[-1]:
+        raise ValueError('invalid top-k')
+    if k == 0:
+        return torch.empty((*scores.shape[:-1], 0), device=scores.device, dtype=torch.long)
+    threshold = scores.topk(k, dim=-1, sorted=False).values.amin(-1, keepdim=True)
+    greater = scores > threshold
+    tied = scores == threshold
+    keep = greater | (tied & (tied.cumsum(-1) <= k - greater.sum(-1, keepdim=True)))
+    positions = torch.arange(scores.shape[-1], device=scores.device, dtype=torch.int32)
+    priority = torch.where(keep, -positions, torch.iinfo(torch.int32).min)
+    idx = priority.topk(k, dim=-1, sorted=True).indices
+    return idx.gather(-1, scores.gather(-1, idx).argsort(dim=-1, descending=True, stable=True))
+
+
+def recurrent_step(mixer, x, state):
+    """Device-native tensor recurrence with FP32 state arithmetic."""
+    with torch.autocast(device_type=x.device.type, enabled=False):
+        y, nxt = mixer.core.step(x[:, 0], state)
+    return y[:, None], nxt
+
+
+# The existing core is the authority for the recurrent equations. Keep a
+# stable session-owned allocation rather than replacing it with views/clones.
+def store_recurrent_state(dst, src):
+    for key in ('angle','ssm','k','v'):
+        a,b=getattr(dst,key),getattr(src,key)
+        if a.shape!=b.shape or a.dtype!=b.dtype or a.device!=b.device:
+            raise RuntimeError('recurrent cache contract changed: '+key)
+        a.copy_(b)
+
+
+def dense_mamba_decode(block, residual, state, step, dtype):
+    """One fixed-shape Mamba+MLP block; compiler sees tensor work, not session I/O."""
+    width=residual.shape[-1]
+    x=F.rms_norm(residual.to(dtype),(width,),block.norm_weight,eps=1e-5)
+    with torch.autocast(device_type=x.device.type,enabled=False):
+        y,nxt=step(block.mixer.core,x[:,0],state)
+    store_recurrent_state(state,nxt)
+    return residual_mlp(block,residual+y[:,None].float(),dtype)
+
+
+def dense_attention_decode(block,residual,state,p,emit_csa,emit_hca,dtype):
+    """Compile attention, both norms, residuals and MLP as one fixed-shape block."""
+    x=F.rms_norm(residual.to(dtype),(residual.shape[-1],),block.norm_weight,eps=1e-5)
+    y=state.static_decode(block.mixer,x,p,emit_csa,emit_hca)
+    return residual_mlp(block,residual+y.float(),dtype)
+
+
+def stop_token_ids(tokenizer):
+    eos=tokenizer.eos_token_id
+    return set(eos if isinstance(eos,(list,tuple)) else ([] if eos is None else [eos]))
+
+
+def verified_trajectory(record,maximum,stop):
+    if not isinstance(record,dict): return False
+    ids=record.get('verified_ids',())
+    return (isinstance(ids,(list,tuple)) and 0<len(ids)<=maximum and
+            record.get('checked_steps')==len(ids) and
+            not any(i in stop for i in ids[:-1]) and
+            (len(ids)==maximum or ids[-1] in stop))
+
+
+def residual_mlp(block,residual,dtype,packed=False):
+    z=F.rms_norm(residual.to(dtype),(residual.shape[-1],),block.norm2_weight,eps=1e-5)
+    a,g=(block.mlp_fc1_int8(z) if packed else F.linear(z,block.mlp_fc1_weight)).chunk(2,-1)
+    activation=a*F.silu(g)
+    return residual+(block.mlp_fc2_int8(activation) if packed else F.linear(activation,block.mlp_fc2_weight)).float()
+
+
+def prefill_recurrent(mixer,x,state,prefill,tile_tokens,chunk_tokens=8):
+    """One projection per bounded tile; configurable bounded SSD scan."""
+    dst=state
+    outputs=[]
+    for piece in x.split(tile_tokens,dim=1):
+        y,state=prefill(mixer,piece,state,chunk_size=chunk_tokens)
+        outputs.append(y)
+    store_recurrent_state(dst,state)
+    return outputs[0] if len(outputs)==1 else torch.cat(outputs,1)
+
+
+def select_token(logits):
+    """Native log-softmax and greedy ID with one host transfer.
+    Token ID is exactly representable in the supported range.
+    """
+    # float64 is not portable on TPU. IQ's vocab fits exactly in float32.
+    if logits.ndim!=1 or not 0<logits.numel()<=2**24: raise ValueError('invalid logits shape or token transport range')
+    token=logits.argmax()
+    lp=logits.log_softmax(-1).gather(0,token.reshape(1)).squeeze(0)
+    chosen,finite,logprob=torch.stack((token.float(),torch.isfinite(logits).all().float(),lp)).cpu().tolist()
+    if not finite or not math.isfinite(logprob): raise FloatingPointError('Nonfinite generation logits')
+    return int(chosen),logprob
+
+class CompressorCache:
+    def __init__(self, rate, dim, capacity, device, dtype, overlap):
+        self.rate, self.dim, self.overlap = rate, dim, overlap
+        width = dim * (2 if overlap else 1)
+        self.pool = torch.zeros((1, capacity//rate, dim), device=device, dtype=dtype)
+        self.pending_k = torch.zeros((1, rate, width), device=device, dtype=dtype)
+        self.pending_g = torch.zeros((1, rate, width), device=device, dtype=torch.float32)
+        self.prev_k = torch.zeros((1, rate, dim), device=device, dtype=dtype) if overlap else None
+        self.prev_g = torch.full((1, rate, dim), -torch.inf, device=device, dtype=torch.float32) if overlap else None
+        self.count = self.tail = 0
+
+    def seed(self, summaries, pending_k=None, pending_g=None, previous_k=None, previous_g=None):
+        """Install canonical full-prefix summaries into an empty compressor."""
+        if self.count or self.tail:
+            raise RuntimeError('compressor already initialized')
+        count=summaries.shape[1]
+        if count>self.pool.shape[1] or summaries.dtype!=self.pool.dtype:
+            raise ValueError('invalid prefill summaries')
+        if (pending_k is None)!=(pending_g is None):
+            raise ValueError('incomplete pending projections')
+        tail=0 if pending_k is None else pending_k.shape[1]
+        if tail>=self.rate or (pending_k is not None and (pending_k.shape!=pending_g.shape or pending_k.dtype!=self.pool.dtype)):
+            raise ValueError('invalid pending projections')
+        if self.overlap and count:
+            if previous_k is None or previous_g is None:
+                raise ValueError('missing overlap boundary')
+            self.prev_k.copy_(previous_k)
+            self.prev_g.copy_(previous_g)
+        self.pool[:,:count].copy_(summaries)
+        if tail:
+            self.pending_k[:,:tail].copy_(pending_k)
+            self.pending_g[:,:tail].copy_(pending_g)
+        self.count,self.tail=count,tail
+
+    def append(self, kv, gate, bias, norm, rope):
+        # Raw projections are saved, not hidden states. Only a bounded tail survives.
+        r, d = self.rate, self.dim
+        assert kv.dtype == self.pool.dtype and kv.shape == gate.shape
+        if kv.shape[1]==1:
+            # Decode writes directly into its existing tail, not a growing tensor.
+            self.pending_k[:,self.tail:self.tail+1].copy_(kv)
+            self.pending_g[:,self.tail:self.tail+1].copy_(gate)
+            self.tail+=1
+            if self.tail<r: return
+            k,g=self.pending_k,self.pending_g
+        else:
+            k = torch.cat((self.pending_k[:, :self.tail], kv), dim=1) if self.tail else kv
+            g = torch.cat((self.pending_g[:, :self.tail], gate.float()), dim=1) if self.tail else gate.float()
+        n, tail = divmod(k.shape[1], r)
+        if self.count+n > self.pool.shape[1]: raise ValueError('compressor capacity exceeded')
+        if n:
+            kfull = k[:, :n*r].reshape(1,n,r,-1)
+            gfull = g[:, :n*r].reshape_as(kfull) + bias.float()
+            if self.overlap:
+                k0,k1 = kfull.split(d,-1); g0,g1 = gfull.split(d,-1)
+                kk = torch.cat((torch.cat((self.prev_k[:,None], k0[:,:-1]),1),k1),2)
+                gg = torch.cat((torch.cat((self.prev_g[:,None], g0[:,:-1]),1),g1),2)
+                self.prev_k.copy_(k0[:,-1]); self.prev_g.copy_(g0[:,-1])
+            else:
+                kk,gg = kfull,gfull
+            summary = norm((kk*gg.softmax(2).to(kk.dtype)).sum(2))
+            pos = torch.arange(self.count,self.count+n,device=kv.device)*r
+            self.pool[:,self.count:self.count+n].copy_(rope(summary,pos))
+            self.count += n
+        if tail:
+            self.pending_k[:,:tail].copy_(k[:,n*r:]); self.pending_g[:,:tail].copy_(g[:,n*r:])
+        self.tail = tail
+
+
+    def static_append(self, kv, gate, bias, norm, rope, pos, emit):
+        r, d = self.rate, self.dim
+        slot=(pos % r).reshape(1)
+        self.pending_k.index_copy_(1,slot,kv)
+        self.pending_g.index_copy_(1,slot,gate.float())
+        if emit:
+            k=self.pending_k; g=self.pending_g+bias.float()
+            if self.overlap:
+                k0,k1=k.split(d,-1); g0,g1=g.split(d,-1)
+                kk=torch.cat((self.prev_k,k1),1); gg=torch.cat((self.prev_g,g1),1)
+                self.prev_k.copy_(k0); self.prev_g.copy_(g0)
+            else:
+                kk,gg=k,g
+            summary=norm((kk*gg.softmax(1).to(kk.dtype)).sum(1,keepdim=True))
+            group=(pos//r).reshape(1)
+            self.pool.index_copy_(1,group,rope(summary,group*r))
+
+    def values(self): return self.pool[:,:self.count]
+
+class AttentionCache:
+    def __init__(self, mixer, capacity, device, dtype):
+        z = mixer.core.config
+        if z.direct_token_indexer or z.normalize_candidate_nonrotary_only:
+            raise ValueError('unsupported attention configuration for schema-10 cache')
+        self.capacity, self.pos, self.window = capacity, 0, z.sliding_window
+        self.local = torch.zeros((1,self.window,z.head_dim),device=device,dtype=dtype)
+        self.csa = CompressorCache(z.csa_compress_rate,z.head_dim,capacity,device,dtype,True)
+        self.index = CompressorCache(z.csa_compress_rate,z.index_head_dim,capacity,device,dtype,True)
+        self.hca = CompressorCache(z.hca_compress_rate,z.head_dim,capacity,device,dtype,False)
+
+    def prefill(self,m,x):
+        """Use the canonical attention forward and seed its cache in one pass."""
+        if self.pos or x.shape[0]!=1 or not 0<x.shape[1]<=self.capacity or m.training:
+            raise ValueError('invalid attention prefill')
+        q=torch.tensor([x.shape[1]-1],device=x.device)
+        target=torch.zeros(1,device=x.device,dtype=torch.long)
+        retrieval=torch.zeros(1,device=x.device)
+        y,_=m(x,q,target,retrieval,cache=self)
+        self.pos=x.shape[1]
+        return y
+
+    def forward(self,m,x):
+        c,z=m.core,m.core.config; b,t,_=x.shape
+        assert b==1 and 0<t<=self.window and self.pos+t<=self.capacity
+        p=torch.arange(self.pos,self.pos+t,device=x.device)
+        qr=c.q_a_norm(c.q_a_proj(x)); q=c.q_b_proj(qr).reshape(b,t,z.num_attention_heads,z.head_dim)
+        if z.normalize_query_output: q=c.q_b_norm(q)
+        q=m.rope(q,p); local=m.rope(c.kv_norm(c.kv_proj(x)),p)
+        assert local.dtype==self.local.dtype
+        # Retain old local history until the entire chunk has attended to it.
+        decode=t==1
+        if decode:
+            self.local[:,self.pos%self.window:self.pos%self.window+1].copy_(local)
+            keys=self.local[:,:min(self.pos+1,self.window)]
+            keypos=None # all resident positions are visible to this query
+        else:
+            lp=torch.arange(max(0,self.pos-self.window+1),self.pos,device=x.device)
+            keys=torch.cat((self.local.index_select(1,lp%self.window),local),1) if self.pos else local
+            keypos=torch.cat((lp,p))
+        self.csa.append(c.compressor_kv_proj(x),c.compressor_gate_proj(x),c.compressor_position_bias,c.compressor_kv_norm,m.rope)
+        self.index.append(c.index_kv_proj(x),c.index_gate_proj(x),c.index_position_bias,c.index_kv_norm,m.rope)
+        self.hca.append(m.hca_kv(x),m.hca_gate(x),m.hca_bias,m.hca_norm,m.rope)
+        assert self.csa.count==self.index.count==(self.pos+t)//z.csa_compress_rate
+        assert self.hca.count==(self.pos+t)//z.hca_compress_rate
+        ik=self.index.values(); hca=self.hca.values()
+        # Top-k is applied to compressed history only, never to raw SWA or HCA.
+        if self.index.count>z.index_topk:
+            iq=m.rope(c.index_q_proj(qr).reshape(b,t,z.index_n_heads,z.index_head_dim),p)
+            iw=c.index_weight_proj(x).float()*z.index_n_heads**-0.5
+            scores=F.relu(fp32_einsum('bqhd,bkd->bqhk',iq,ik))*z.index_head_dim**-0.5
+            allowed=torch.arange(self.index.count,device=x.device)[None,:]<(p[:,None]+1)//z.csa_compress_rate
+            # Truly exclude future groups (finite training sentinel could win for extreme scores).
+            scores=(scores*iw.unsqueeze(-1)).sum(2).masked_fill(~allowed[None],-torch.inf)
+            top=stable_topk(scores,z.index_topk)
+            valid=top<(p[None,:,None]+1)//z.csa_compress_rate
+            selected=self.csa.values()[torch.arange(b,device=x.device)[:,None,None],top]
+        else:
+            # When every summary fits, ranking cannot change membership. Avoid index scoring entirely.
+            selected=self.csa.values()[:,None].expand(b,t,-1,-1)
+            valid=(torch.arange(self.csa.count,device=x.device)[None,None,:]<(p[None,:,None]+1)//z.csa_compress_rate)
+        sl=fp32_einsum('bqhd,bkd->bqhk',q,keys)*c.scale
+        if not decode:
+            lm=(keypos[None,:]<=p[:,None])&(keypos[None,:]>p[:,None]-self.window)
+            sl=sl.masked_fill(~lm[None,:,None,:],-torch.inf)
+        sc=(fp32_einsum('bqhd,bqkd->bqhk',q,selected)*c.scale).masked_fill(~valid[:,:,None,:],-torch.inf)
+        hm=torch.arange(self.hca.count,device=x.device)[None,:]<(p[:,None]+1)//z.hca_compress_rate
+        sh=(fp32_einsum('bqhd,bkd->bqhk',q,hca)*c.scale).masked_fill(~hm[None,:,None,:],-torch.inf)
+        logits=torch.cat((sl,sc,sh,c.sinks.float()[None,None,:,None].expand(b,t,-1,1)),-1)
+        wl,wc,wh,_=logits.float().softmax(-1).to(keys.dtype).split((keys.shape[1],selected.shape[2],hca.shape[1],1),-1)
+        y=(fp32_einsum('bqhk,bkd->bqhd',wl,keys)+fp32_einsum('bqhk,bqkd->bqhd',wc,selected)+fp32_einsum('bqhk,bkd->bqhd',wh,hca)).to(keys.dtype)
+        y=c.output(m.rope(y,p,inverse=True).reshape(b*t,z.num_attention_heads,z.head_dim)).reshape(b,t,-1)
+        if not decode: self.local.index_copy_(1,p%self.window,local)
+        self.pos+=t
+        return y
+
+
+    def static_decode(self,m,x,p,emit_csa,emit_hca):
+        """Fixed-shape tensor graph; absolute position is a tensor, not a guard.
+        Three scheduled variants: ordinary, CSA boundary, CSA/HCA boundary
+        (four variants if rates are not nested). Invalid slots are initialized
+        to zero and masked; no data-dependent slicing or scalar host reads.
+        """
+        c,z=m.core,m.core.config
+        qr=c.q_a_norm(c.q_a_proj(x)); q=c.q_b_proj(qr).reshape(1,1,z.num_attention_heads,z.head_dim)
+        if z.normalize_query_output: q=c.q_b_norm(q)
+        q=m.rope(q,p); local=m.rope(c.kv_norm(c.kv_proj(x)),p)
+        self.local.index_copy_(1,p%self.window,local)
+        self.csa.static_append(c.compressor_kv_proj(x),c.compressor_gate_proj(x),c.compressor_position_bias,c.compressor_kv_norm,m.rope,p,emit_csa)
+        self.index.static_append(c.index_kv_proj(x),c.index_gate_proj(x),c.index_position_bias,c.index_kv_norm,m.rope,p,emit_csa)
+        self.hca.static_append(m.hca_kv(x),m.hca_gate(x),m.hca_bias,m.hca_norm,m.rope,p,emit_hca)
+        keys=self.local; ik=self.index.pool; hca=self.hca.pool
+        allowed=torch.arange(ik.shape[1],device=x.device)<(p+1)//z.csa_compress_rate
+        if ik.shape[1]>z.index_topk:
+            iq=m.rope(c.index_q_proj(qr).reshape(1,1,z.index_n_heads,z.index_head_dim),p)
+            iw=c.index_weight_proj(x).float()*z.index_n_heads**-0.5
+            scores=(F.relu(fp32_einsum('bqhd,bkd->bqhk',iq,ik))*z.index_head_dim**-0.5*iw.unsqueeze(-1)).sum(2)
+            top=stable_topk(scores.masked_fill(~allowed,-torch.inf),z.index_topk)
+            selected=self.csa.pool[:,top.reshape(-1)].unsqueeze(1)
+            valid=top<(p+1)//z.csa_compress_rate
+        else:
+            selected=self.csa.pool[:,None]; valid=allowed[None,None]
+        lm=torch.arange(self.window,device=x.device)<(p+1).clamp(max=self.window)
+        hm=torch.arange(hca.shape[1],device=x.device)<(p+1)//z.hca_compress_rate
+        sl=(fp32_einsum('bqhd,bkd->bqhk',q,keys)*c.scale).masked_fill(~lm,-torch.inf)
+        sc=(fp32_einsum('bqhd,bqkd->bqhk',q,selected)*c.scale).masked_fill(~valid[:,:,None,:],-torch.inf)
+        sh=(fp32_einsum('bqhd,bkd->bqhk',q,hca)*c.scale).masked_fill(~hm,-torch.inf)
+        logits=torch.cat((sl,sc,sh,c.sinks.float()[None,None,:,None]),-1)
+        wl,wc,wh,_=logits.softmax(-1).to(keys.dtype).split((keys.shape[1],selected.shape[2],hca.shape[1],1),-1)
+        y=(fp32_einsum('bqhk,bkd->bqhd',wl,keys)+fp32_einsum('bqhk,bqkd->bqhd',wc,selected)+fp32_einsum('bqhk,bkd->bqhd',wh,hca)).to(keys.dtype)
+        return c.output(m.rope(y,p,inverse=True).reshape(1,z.num_attention_heads,z.head_dim)).reshape(1,1,-1)
+
+    def decode(self,m,x,compiled=None):
+        if self.pos>=self.capacity: raise ValueError('attention capacity exceeded')
+        p=torch.tensor([self.pos],device=x.device,dtype=torch.long)
+        r,h=self.csa.rate,self.hca.rate
+        ec,eh=(self.pos+1)%r==0,(self.pos+1)%h==0
+        fn=compiled if compiled is not None else self.static_decode
+        y=fn(m,x,p,ec,eh)
+        self.advance()
+        return y
+
+    def advance(self):
+        self.pos+=1
+        for comp in (self.csa,self.index,self.hca):
+            comp.count,comp.tail=divmod(self.pos,comp.rate)
+
+    def bytes(self):
+        tensors=[self.local]
+        for comp in (self.csa,self.index,self.hca):
+            tensors += [v for v in vars(comp).values() if torch.is_tensor(v)]
+        return sum(v.numel()*v.element_size() for v in tensors)
+
+def cache_budget(model, capacity, dtype, attention_layers):
+    size = torch.empty((), dtype=dtype).element_size()
+    total = 0
+    for b in model.blocks:
+        if b.i in attention_layers:
+            z = b.mixer.core.config
+            total += z.sliding_window*z.head_dim*size
+            for rate,dim,overlap in ((z.csa_compress_rate,z.head_dim,True),(z.csa_compress_rate,z.index_head_dim,True),(z.hca_compress_rate,z.head_dim,False)):
+                total += capacity//rate*dim*size + rate*dim*(2 if overlap else 1)*(size+4)
+                if overlap: total += rate*dim*(size+4)
+        else:
+            c = b.mixer.config
+            total += 4*c.nheads*(c.num_rope_angles+c.headdim*c.d_state) + size*c.nheads*(c.mimo_rank*c.d_state+c.headdim)
+    return total
+
+def fixed_ssd_chunk(fn, size, q, k, v, old_k, old_v, initial, log_a, beta, gamma, mimo_x):
+    """Fixed-size compiled SSD tile; padding is neutral and never becomes logical tokens."""
+    t=q.shape[1]
+    if not 0<t<=size:
+        raise ValueError('invalid compiled SSD tile length')
+    def pad(x):
+        if t==size: return x.contiguous()
+        return torch.cat((x,x.new_zeros((x.shape[0],size-t,*x.shape[2:]))),dim=1).contiguous()
+    out,final=fn(pad(q),pad(k),pad(v),old_k.contiguous(),old_v.contiguous(),initial.contiguous(),pad(log_a),pad(beta),pad(gamma),mimo_x.contiguous())
+    return out[:,:t],final
+
+
+class IQSession:
+    """Explicit per-request ownership. Failed sessions cannot resume partial writes."""
+    def __init__(self,model,capacity,device,dtype,parallel_prefill,state_type,attention_layers,trace=None,static_decode=False,compile_backend=None,cache_capacity=None,prefill_tile_tokens=64,mamba_compile_backend=None,ssd_compile_backend=None,ssd_chunk_fn=None,attention_precision="HIGHEST",deferred_fusion=False,ssd_chunk_tokens=8):
+        self.model,self.capacity,self.device,self.dtype=model,capacity,device,dtype
+        self.parallel_prefill,self.state_type,self.attention_layers=parallel_prefill,state_type,set(attention_layers)
+        self.attention_precision=attention_precision; self.deferred_fusion=deferred_fusion
+        if ssd_compile_backend is not None:
+            if ssd_chunk_fn is None: raise ValueError('compiled SSD requires the canonical chunk function')
+            compiled_chunk=torch.compile(ssd_chunk_fn,backend=ssd_compile_backend,fullgraph=True,dynamic=False)
+            self.parallel_prefill=functools.partial(parallel_prefill,chunk_fn=functools.partial(fixed_ssd_chunk,compiled_chunk,ssd_chunk_tokens))
+        self.trace=trace; self.pos=0; self.valid=True; self.states={}; self.static_decode=static_decode
+        if type(prefill_tile_tokens) is not int or prefill_tile_tokens not in (8,16,32,64,128): raise ValueError('invalid prefill tile')
+        packed=getattr(model,'packed_int8',False)
+        # Dynamic CPU quantization can use input-dependent scales; preserve its original tiling.
+        self.prefill_tile_tokens=8 if packed else prefill_tile_tokens
+        if type(ssd_chunk_tokens) is not int or ssd_chunk_tokens not in (8,16,32) or ssd_chunk_tokens>prefill_tile_tokens: raise ValueError("invalid SSD scan chunk")
+        self.ssd_chunk_tokens=8 if packed else ssd_chunk_tokens
+        self.mamba_steps={}
+        self.attention_decode=torch.compile(dense_attention_decode,backend=compile_backend,fullgraph=True,dynamic=False) if static_decode and compile_backend is not None else None
+        self.mamba_decode=dense_mamba_decode
+        if mamba_compile_backend is not None and not packed:
+            self.mamba_decode=torch.compile(dense_mamba_decode,backend=mamba_compile_backend,fullgraph=True,dynamic=False)
+        alloc_capacity=capacity if cache_capacity is None else cache_capacity
+        if alloc_capacity<capacity: raise ValueError("allocation smaller than session")
+        if capacity<=0: raise ValueError('capacity must be positive')
+        expected=cache_budget(model,alloc_capacity,dtype,self.attention_layers)
+        if device.type=='cuda':
+            free,_=torch.cuda.mem_get_info(device)
+            if expected > free: raise MemoryError(f'cache needs {expected} bytes; free VRAM {free}')
+        for b in model.blocks:
+            if b.i in self.attention_layers:
+                if alloc_capacity>b.mixer.core.config.max_position_embeddings: raise ValueError('capacity exceeds architecture')
+                self.states[b.i]=AttentionCache(b.mixer,alloc_capacity,device,dtype)
+                if static_decode and alloc_capacity<max(self.states[b.i].csa.rate,self.states[b.i].hca.rate): raise ValueError("static cache requires at least one slot per compressor")
+            else:
+                self.states[b.i]=state_type.create(1,b.mixer.config,device=device,kv_dtype=dtype)
+                if not packed:
+                    step=type(b.mixer.core).step
+                    self.mamba_steps[b.i]=step
+
+        if self.bytes()!=expected: raise RuntimeError("cache allocation accounting mismatch")
+        self.allocated_bytes=expected
+
+    def bytes(self):
+        total=0
+        for state in self.states.values():
+            total+=state.bytes() if isinstance(state,AttentionCache) else sum(v.numel()*v.element_size() for v in (state.angle,state.ssm,state.k,state.v))
+        return total
+
+    def close(self): self.valid=False; self.states.clear(); self.mamba_steps.clear(); self.mamba_decode=None; self.attention_decode=None; self.parallel_prefill=None
+
+    @torch.inference_mode()
+    def run(self,ids, *, check_finite=True):
+        if not self.valid: raise RuntimeError('cache invalidated; create a new session')
+        if not ids or self.pos+len(ids)>self.capacity: raise ValueError('invalid input or cache capacity exceeded')
+        if self.pos and len(ids)!=1: raise ValueError('decode accepts exactly one token after prefill')
+        vocab=self.model.vocab_size if hasattr(self.model,"vocab_size") else self.model.embedding.shape[0]
+        width=self.model.hidden_size if hasattr(self.model,"hidden_size") else self.model.embedding.shape[1]
+        if any(type(i) is not int or not 0<=i<vocab for i in ids): raise ValueError('invalid token ID')
+        try:
+            with eager_scope(self.device,self.deferred_fusion), precision_scope(self.device), torch.autocast(device_type=self.device.type,dtype=self.dtype,enabled=self.device.type in ('cuda','tpu')):
+                tokens=torch.tensor([ids],device=self.device,dtype=torch.long)
+                packed=getattr(self.model,"packed_int8",False)
+                x=(self.model.embedding_int8(tokens) if packed else F.embedding(tokens,self.model.embedding)).float()
+                for b in self.model.blocks:
+                    if self.trace: self.trace('layer.start',layer=b.i,pos=self.pos,tokens=len(ids))
+                    state=self.states[b.i]
+                    if b.i not in self.attention_layers and self.pos and len(ids)==1 and not packed:
+                        x=self.mamba_decode(b,x,state,self.mamba_steps[b.i],self.dtype)
+                        if self.trace:
+                            if check_finite and not torch.isfinite(x).all().item(): raise FloatingPointError(f'nonfinite block {b.i}')
+                            self.trace('layer.ok',layer=b.i,pos=self.pos,tokens=len(ids))
+                        continue
+                    if b.i in self.attention_layers and self.static_decode and self.pos and self.attention_decode is not None:
+                        p=torch.tensor([state.pos],device=self.device,dtype=torch.long)
+                        ec,eh=(state.pos+1)%state.csa.rate==0,(state.pos+1)%state.hca.rate==0
+                        if state.pos!=self.pos or state.pos>=state.capacity: raise RuntimeError('attention position contract violated')
+                        with precision_scope(self.device,self.attention_precision):
+                            x=self.attention_decode(b,x,state,p,ec,eh,self.dtype)
+                        state.advance()
+                        if self.trace:
+                            if check_finite and not torch.isfinite(x).all().item(): raise FloatingPointError(f'nonfinite block {b.i}')
+                            self.trace('layer.ok',layer=b.i,pos=self.pos,tokens=len(ids))
+                        continue
+                    norm=F.rms_norm(x.to(self.dtype),(width,),b.norm_weight,eps=1e-5)
+                    if b.i in self.attention_layers:
+                        assert state.pos==self.pos
+                        with precision_scope(self.device,self.attention_precision):
+                            if not self.pos and not packed:
+                                y=state.prefill(b.mixer,norm)
+                            elif self.static_decode and self.pos:
+                                y=state.decode(b.mixer,norm)
+                            else:
+                                y=torch.cat([state.forward(b.mixer,piece) for piece in norm.split(min(128,state.window),dim=1)],1)
+                    else:
+                        with torch.autocast(device_type=self.device.type,enabled=False):
+                            if self.pos and len(ids)==1:
+                                y,nxt=recurrent_step(b.mixer,norm,state)
+                                store_recurrent_state(state,nxt)
+                            else:
+                                y=prefill_recurrent(b.mixer,norm,state,self.parallel_prefill,self.prefill_tile_tokens,self.ssd_chunk_tokens)
+                    x=residual_mlp(b,x+y.float(),self.dtype,packed)
+                    if self.trace:
+                        if check_finite and not torch.isfinite(x).all().item(): raise FloatingPointError(f'nonfinite block {b.i}')
+                        self.trace('layer.ok',layer=b.i,pos=self.pos,tokens=len(ids))
+                hidden=F.rms_norm(x.to(self.dtype),(width,),self.model.final_norm,eps=1e-5)[:,-1] if not packed else F.rms_norm(x[:,-1].to(self.dtype),(width,),self.model.final_norm,eps=1e-5)
+                logits=(self.model.head_int8(hidden) if packed else F.linear(hidden,self.model.head)).float().squeeze(0)
+            if check_finite and not torch.isfinite(logits).all().item(): raise FloatingPointError('nonfinite logits')
+            self.pos+=len(ids)
+            if self.trace: self.trace('cache.advance',position=self.pos,bytes=self.allocated_bytes)
+            return logits
+        except BaseException:
+            self.close(); raise

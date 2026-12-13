@@ -1,0 +1,89 @@
+"""Regression tests for the actual source paths, with no paid hardware or model downloads."""
+import json
+import logging
+import tempfile
+import unittest
+import zipfile
+from pathlib import Path
+import torch
+from iq_runtime.cache import AttentionCache, fixed_ssd_chunk
+from iq_runtime.persistence import evidence_archive
+from iq_runtime.profiling import TraceLoss, warm_decode_index
+from iq_durable_fixture import mixer, ctx
+
+
+class PermanentRuntimeTests(unittest.TestCase):
+    def test_seed_uses_canonical_summaries_and_only_projects_each_token_once(self):
+        for dtype in (torch.float32,torch.bfloat16):
+            for length in (1,3,4,7,8,9,37,1022):
+                with self.subTest(dtype=dtype,length=length):
+                    torch.manual_seed(12)
+                    m=mixer(2);m.core.config.max_position_embeddings=1024
+                    x=torch.randn(1,length+2,8)*.1
+                    cache=AttentionCache(m,1024,torch.device('cpu'),dtype)
+                    before=cache.bytes(); calls=[]
+                    modules=[m.core.compressor_kv_proj,m.core.index_kv_proj,m.hca_kv]
+                    with torch.inference_mode(),torch.autocast('cpu',dtype=dtype,enabled=dtype!=torch.float32):
+                        query=torch.tensor([length-1]);target=torch.zeros(1,dtype=torch.long);retrieval=torch.zeros(1)
+                        expected,_=m(x[:,:length],query,target,retrieval)
+                        handles=[module.register_forward_hook(lambda _m,args,_out,i=i:calls.append((i,args[0].shape[1]))) for i,module in enumerate(modules)]
+                        try: actual=cache.prefill(m,x[:,:length])
+                        finally:
+                            for h in handles:h.remove()
+                        self.assertTrue(torch.equal(actual,expected))
+                        for i in range(3): self.assertEqual(sum(n for j,n in calls if j==i),length)
+                        p=torch.arange(length)
+                        r=m.core.config.csa_compress_rate
+                        c=m.core
+                        for comp,proj,gate,bias,norm,dim in ((cache.csa,c.compressor_kv_proj,c.compressor_gate_proj,c.compressor_position_bias,c.compressor_kv_norm,c.config.head_dim),(cache.index,c.index_kv_proj,c.index_gate_proj,c.index_position_bias,c.index_kv_norm,c.config.index_head_dim)):
+                            expected_pool=m.rope(m.overlap(x[:,:length],proj,gate,bias,norm,dim,r),p[::r][:length//r])
+                            self.assertTrue(torch.equal(comp.values(),expected_pool))
+                        for t in range(length,length+2):
+                            y=cache.decode(m,x[:,t:t+1]);ref,_=m(x[:,:t+1],torch.tensor([t]),target,retrieval)
+                            torch.testing.assert_close(y,ref[:,-1:],atol=.005 if dtype==torch.bfloat16 else 2e-6,rtol=.02)
+                        self.assertEqual(cache.pos,length+2);self.assertEqual(cache.bytes(),before)
+    def test_fixed_ssd_tail_matches_unpadded_equations(self):
+        torch.manual_seed(21)
+        fn=ctx['parallel_chunk']
+        for t in (1,2,7,8):
+            b,r,n,s,p=1,2,3,4,5
+            q=torch.randn(b,t,r,n,s)*.1;k=torch.randn_like(q);v=torch.randn(b,t,n,p)
+            args=(q,k,v,torch.randn(b,r,n,s),torch.randn(b,n,p),torch.randn(b,n,p,s),-torch.rand(b,t,n),torch.rand(b,t,n),torch.rand(b,t,n),torch.rand(n,r,p))
+            ref=fn(*args); actual=fixed_ssd_chunk(fn,8,*args)
+            for a,e in zip(actual,ref):torch.testing.assert_close(a,e,atol=2e-6,rtol=2e-5)
+    def test_oversized_profiles_do_not_destroy_essential_evidence(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            work=Path(tmp);(work/'trace.jsonl').write_text('failure\n');(work/'qualification.json').write_text('{"state":"failed"}')
+            (work/'xprof').mkdir();(work/'xprof'/'small').write_bytes(b'ok')
+            (work/'compiler-trace').mkdir();large=work/'compiler-trace'/'big';large.write_bytes(b'x'*8192)
+            p=work/'evidence.zip';evidence_archive(work,p,include_profiles=True,max_bytes=1024)
+            with zipfile.ZipFile(p) as z:
+                index=json.loads(z.read('evidence-index.json'));self.assertIn('trace.jsonl',z.namelist());self.assertEqual(index['groups']['compiler-trace']['status'],'omitted_budget');self.assertEqual(index['groups']['xprof']['status'],'included');self.assertNotIn('compiler-trace/big',z.namelist());self.assertLessEqual(sum(i.file_size for i in z.infolist()),1024)
+            self.assertEqual(large.stat().st_size,8192)
+            original=p.read_bytes()
+            (work/'trace.jsonl').write_bytes(b'x'*8192)
+            with self.assertRaisesRegex(RuntimeError,'essential diagnostics'):evidence_archive(work,p,include_profiles=True,max_bytes=1024)
+            self.assertEqual(p.read_bytes(),original)
+    def test_profile_variant_selection_and_loss_accounting(self):
+        self.assertIsNone(warm_decode_index([{'variant':['prefill']},{'variant':[False]}],2))
+        self.assertEqual(warm_decode_index([{'variant':['prefill']},{'variant':[False]},{'variant':[True]},{'variant':[False]}],4),3)
+        h=TraceLoss();h.emit(logging.LogRecord('absl',logging.WARNING,'',1,'torch_tpu tracing dropped 321 events since last drain',(),None));h.emit(logging.LogRecord('absl',logging.WARNING,'',1,'other warning',(),None));self.assertEqual((h.events,h.warnings),(321,1))
+    def test_rotary_padding_keeps_tensor_device(self):
+        from iq_model.state.mamba3_cpu import _rotary_qk_step_cpu
+        for device in ('cpu','meta'):
+            q=torch.ones((1,4,2,8),device=device)
+            state=torch.zeros((1,2,2),device=device)
+            dt=torch.ones((1,2),device=device)
+            bias=torch.zeros((4,2,8),device=device)
+            a,b,angle=_rotary_qk_step_cpu(q,q,state,state,dt,bias,bias)
+            self.assertEqual(a.device.type,device)
+            self.assertEqual(b.device.type,device)
+            self.assertEqual(angle.device.type,device)
+            if device=='cpu':
+                torch.testing.assert_close(a,q)
+                torch.testing.assert_close(b,q)
+                torch.testing.assert_close(angle,state)
+
+if __name__=='__main__':
+    torch.set_num_threads(1)
+    unittest.main()

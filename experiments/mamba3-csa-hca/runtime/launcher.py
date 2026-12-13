@@ -1,0 +1,50 @@
+"""Execute the source-controlled durable IQ stages in a single notebook session."""
+from pathlib import Path
+import hashlib
+import subprocess
+import sys
+
+ROOT=Path(__file__).resolve().parents[3]
+STAGE_DIR=Path(__file__).resolve().parent/'stages'
+STAGE_NAMES=('01_setup','02_auth','03_source','04_checkpoint','05_model','06_cache','07_dispatch','08_validation','09_generation','10_diagnostics')
+
+
+def clean_revision(root):
+    head=subprocess.check_output(['git','-C',str(root),'rev-parse','HEAD'],text=True).strip()
+    if subprocess.check_output(['git','-C',str(root),'status','--porcelain','--untracked-files=all'],text=True).strip():
+        raise RuntimeError('IQ source checkout is not clean')
+    return head
+
+
+class IQRun:
+    def __init__(self,settings):
+        if any(k=='iq_runtime' or k.startswith('iq_runtime.') for k in sys.modules):
+            from iq_runtime import config
+            if Path(config.__file__).resolve().parent!=ROOT/'iq_runtime':
+                raise RuntimeError('A different IQ runtime is already imported')
+        sys.dont_write_bytecode=True
+        sys.path.insert(0,str(ROOT))
+        from iq_runtime.config import Settings
+        if not isinstance(settings,Settings): raise TypeError('Expected repository Settings')
+        self.revision=clean_revision(ROOT)
+        modules={p.name:hashlib.sha256(p.read_bytes()).hexdigest() for p in sorted((ROOT/'iq_runtime').glob('*.py'))}
+        stage_sources={name:(STAGE_DIR/(name+'.py')).read_bytes() for name in STAGE_NAMES}
+        h=hashlib.sha256(Path(__file__).read_bytes())
+        for name,source in stage_sources.items():
+            h.update(name.encode()+b'\0');h.update(hashlib.sha256(source).digest())
+        self.namespace={'__name__':'__main__','SETTINGS':settings,'SOURCE_REPO':ROOT,'REV':self.revision,'MODULE_HASHES':modules,'NOTEBOOK_EXECUTION_HASH':h.hexdigest()}
+        self._code={name:compile(source,str(STAGE_DIR/(name+'.py')),'exec') for name,source in stage_sources.items()}
+
+    def run_stage(self,name):
+        if clean_revision(ROOT)!=self.revision: raise RuntimeError('IQ revision changed during run')
+        exec(self._code[name],self.namespace)
+
+    def initialize(self):
+        for name in STAGE_NAMES[:7]:
+            self.run_stage(name)
+
+    def qualify(self):
+        self.run_stage('08_validation')
+
+    def generate(self):
+        self.run_stage('09_generation')
