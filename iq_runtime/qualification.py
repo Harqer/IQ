@@ -1,7 +1,7 @@
-"""Same-input production decode qualification without mutating a live session."""
+"""Same-input production prefill and decode qualification without mutating a live session."""
 import copy
 import torch
-from .cache import dense_mamba_decode, dense_attention_decode, residual_mlp
+from .cache import dense_mamba_decode, dense_attention_decode, residual_mlp, fixed_ssd_chunk
 from torch.nn import functional as F
 
 
@@ -56,3 +56,12 @@ def qualify_decode_block(session,block,residual,check):
                 if torch.is_tensor(tensor):
                     _compare_cache_tensor(label+'_'+name+'_'+key,getattr(cb,key),tensor,check)
     return production
+
+
+def compare_ssd_paths(label, actual, args, eager_chunk, tile_size, check):
+    """Isolate compiler and padding effects using the real production SSD operands."""
+    padded=fixed_ssd_chunk(eager_chunk,tile_size,*args)
+    unpadded=eager_chunk(*args)
+    for i,name in enumerate(('output','state')):
+        check(label+'_compiled_vs_padded_eager_'+name,actual[i],padded[i])
+        check(label+'_padded_vs_unpadded_eager_'+name,padded[i],unpadded[i])

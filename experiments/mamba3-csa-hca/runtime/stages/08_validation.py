@@ -95,7 +95,11 @@ if SETTINGS.mode=='inference' and TARGET!='cpu_int8':
                 def observe(block,residual,production):
                     reference,_=block(residual,query,target,retrieval)
                     check_close(f'prefill_block_{block.i}_same_input',production,reference,required=False)
-                diagnostic.run(ids,prefill_observer=observe)
+                def observe_ssd(layer,chunk,args,actual):
+                    compare_ssd_paths(f'prefill_ssd_block_{layer}_chunk_{chunk}',actual,args,parallel_chunk,
+                                      policy['ssd_chunk_tokens'],lambda label,a,b:check_close(label,a,b,required=False))
+                diagnostic.run(ids,prefill_observer=observe,
+                               ssd_observer=observe_ssd if policy['ssd_compile_backend'] else None)
             except Exception as exc:
                 event('prefill.diagnostic.error',detail=redact(str(exc)))
             finally: diagnostic.close()
@@ -103,7 +107,7 @@ if SETTINGS.mode=='inference' and TARGET!='cpu_int8':
         finally: session.close()
         return int(expected.argmax().item())
 
-    from iq_runtime.qualification import qualify_decode_block
+    from iq_runtime.qualification import qualify_decode_block, compare_ssd_paths
 
     def reference_with_block_inputs(prefix):
         """Capture only the final-token tensors from the independent full-prefix oracle."""
