@@ -26,7 +26,7 @@ with stage('authentication'):
     if api is None: raise RuntimeError('Login did not provide read access as syndicatewaah. Check the account and retry.')
     event('auth.ok',owner=api.whoami()['name'],bucket=BUCKET)
     from iq_runtime.persistence import DurableStore,identity,archive_tree,restore_tree,evidence_archive
-    import platform
+    import hashlib, platform
     from iq_runtime.config import TPU_ALLOW_EXCESS_PRECISION
     if (SETTINGS.mode=='inference' and SETTINGS.persist_inference) or (SETTINGS.persist_compiler_cache and TARGET in ('tpu','cuda')):
         DURABLE=DurableStore(api,SETTINGS.bucket_budget_gib,ARTIFACTS/'durable')
