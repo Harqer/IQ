@@ -198,10 +198,15 @@ def build_model(state,device,dtype,*,target,token,artifact_path):
             kpos=torch.arange(ik.shape[1],device=x.device); hpos=torch.arange(hca.shape[1],device=x.device)
             def index(qx,wx,qp):
                 s=F.relu(fp32_einsum('bqhd,bkd->bqhk',qx,ik))*z.index_head_dim**-0.5
-                return (s*wx.unsqueeze(-1)).sum(2).masked_fill(kpos[None,None,:]>=(qp+1)//r,-1e4 if self.training else float('-inf'))
+                return (s*wx.unsqueeze(-1)).sum(2).masked_fill(kpos[None,None,:]>=(qp+1)//r,float('-inf'))
             if self.training:
                 scores=index(iq[batch,query][:,None],iw[batch,query][:,None],query[:,None,None]).squeeze(1)
-                aux=F.cross_entropy(scores,target,reduction='none')*retrieval
+                # Unsupervised rows may have no visible group at their query.
+                # Do not pass all -inf logits through cross entropy and multiply NaN by zero.
+                active=retrieval[:,None]!=0
+                safe_scores=torch.where(active,scores,torch.zeros_like(scores))
+                safe_target=torch.where(active.squeeze(1),target,torch.zeros_like(target))
+                aux=F.cross_entropy(safe_scores,safe_target,reduction='none')*retrieval
             else:
                 aux=x.new_zeros(b,dtype=torch.float32)
             out=[]
