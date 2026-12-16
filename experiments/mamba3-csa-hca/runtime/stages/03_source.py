@@ -34,9 +34,11 @@ with stage('source_and_accelerator'):
             compiled='tpu' if TARGET=='tpu' and any(SETTINGS.inference_policy(TARGET)[k] for k in ('compile_backend','mamba_compile_backend','mamba_prefill_compile_backend')) else None
             event('hardware.precision_verified',**precision_probe(device,backend=compiled,compute_dtype=dtype))
             prefill_policy=SETTINGS.inference_policy(TARGET)
-            from iq_runtime.qualification import verify_mamba_bc_norm
+            from iq_runtime.qualification import verify_mamba_bc_norm, verify_residual_rms_norm
             event('hardware.mamba_bc_norm_verified',**verify_mamba_bc_norm(
                 device,dtype,prefill_policy['mamba_prefill_compile_backend'],prefill_policy['deferred_fusion']))
+            event('hardware.residual_rms_norm_verified',**verify_residual_rms_norm(
+                device,dtype,compiled,prefill_policy['deferred_fusion']))
             if prefill_policy['mamba_prefill_compile_backend']:
                 from iq_runtime.qualification import verify_mamba_prefill_graph
                 event('hardware.mamba_prefill_graph_verified',**verify_mamba_prefill_graph(device,dtype,prefill_policy,PARITY_ATOL,PARITY_RTOL))

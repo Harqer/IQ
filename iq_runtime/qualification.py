@@ -3,7 +3,7 @@ import copy
 import torch
 from .cache import dense_mamba_decode, dense_attention_decode, dense_mamba_prefill_features, dense_mamba_prefill_projection, prefill_mamba_block, residual_mlp, fixed_ssd_chunk
 from .backend import eager_scope, precision_scope
-from torch.nn import functional as F
+from iq_model.norm import rms_norm_fp32
 
 
 def _clone_cache(state):
@@ -46,7 +46,7 @@ def qualify_decode_block(session,block,residual,check):
             a.advance(); b.advance()
         else:
             # Non-static production uses the canonical dynamic cache path.
-            norm=F.rms_norm(residual.to(session.dtype),(residual.shape[-1],),block.norm_weight,eps=1e-5)
+            norm=rms_norm_fp32(residual.to(session.dtype),block.norm_weight,eps=1e-5)
             eager=residual_mlp(block,residual+a.forward(block.mixer,norm).float(),session.dtype)
             production=residual_mlp(block,residual+b.forward(block.mixer,norm).float(),session.dtype)
         check(label+'_output',production,eager)
@@ -144,6 +144,43 @@ def verify_mamba_bc_norm(device, dtype, backend, deferred):
             torch.testing.assert_close(actual,expected,atol=0,rtol=0,
                                        msg=label+" B/C RMSNorm midpoint rounding")
     return {"dtype": str(dtype), "elements": x.numel(), "eager": True,
+            "compiled": backend is not None, "parity": True}
+
+
+@torch.inference_mode()
+def verify_residual_rms_norm(device, dtype, backend, deferred):
+    """Exercise the captured Block 5 rounding boundary before model recovery."""
+    import json
+    from pathlib import Path
+    from .backend import compile_inference_graph
+
+    fixture = json.loads((Path(__file__).parent / "fixtures/residual_rms_norm_block5.json").read_text())
+    row = torch.tensor(fixture["row"], dtype=dtype, device="cpu")
+    if row.numel() != 2048:
+        raise RuntimeError("Residual RMSNorm fixture has an unexpected width")
+    # Original six-token shape; only the three offending scale entries are needed.
+    inp = row.reshape(1, 1, 2048).expand(1, 6, 2048).contiguous()
+    weight = torch.zeros(2048, dtype=dtype, device="cpu")
+    for lane, scale in fixture["lanes"].items():
+        weight[int(lane)] = scale
+    xd = inp.double()
+    expected = (xd * weight.double() / (xd.square().mean(-1, keepdim=True) + 1e-5).sqrt()).to(dtype)
+    if dtype == torch.bfloat16:
+        assert expected[0, 1, [346, 425, 1515]].tolist() == [
+            -0.2001953125, -0.0250244140625, -0.0250244140625
+        ], "Residual RMSNorm midpoint fixture changed"
+    paths = [("eager", rms_norm_fp32)]
+    if backend is not None:
+        paths.append(("compiled", compile_inference_graph(rms_norm_fp32, backend)))
+    with eager_scope(device, deferred), precision_scope(device), torch.autocast(device_type=device.type, dtype=dtype, enabled=device.type != "cpu"):
+        x, w = inp.to(device), weight.to(device)
+        for label, fn in paths:
+            actual = fn(x, w, eps=1e-5).cpu()
+            if actual.dtype != dtype:
+                raise RuntimeError(label + " residual RMSNorm output dtype changed")
+            torch.testing.assert_close(actual, expected, atol=0, rtol=0,
+                                       msg=label + " residual RMSNorm midpoint rounding")
+    return {"dtype": str(dtype), "elements": inp.numel(), "eager": True,
             "compiled": backend is not None, "parity": True}
 
 

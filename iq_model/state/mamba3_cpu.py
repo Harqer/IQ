@@ -72,6 +72,8 @@ import torch
 import torch.nn.functional as F
 from torch import nn
 
+from ..norm import rms_norm_fp32
+
 MAMBA3_CPU_SOURCE_COMMIT = "e9594ce1c732d97440f0332fdc43170a2294dbfa"
 
 _DT_MIN = 0.001
@@ -338,11 +340,7 @@ class _RMSNormCPU(nn.Module):
             # handwritten mean/sqrt/reciprocal path diverged across TPU
             # eager and compiled execution at a BF16 rounding midpoint.
             # Keep grouped/gated normalization on the original source port.
-            with torch.autocast(device_type=x.device.type, enabled=False):
-                normalized = F.rms_norm(
-                    x.float(), (x.shape[-1],), self.weight.float(), eps=self.eps
-                )
-            return normalized.to(x.dtype)
+            return rms_norm_fp32(x, self.weight, eps=self.eps)
         return _rms_norm_ref_cpu(
             x,
             self.weight,

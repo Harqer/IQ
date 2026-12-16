@@ -6,6 +6,7 @@ import torch
 import functools, math
 from torch.nn import functional as F
 from .backend import precision_scope, eager_scope, compile_inference_graph
+from iq_model.norm import rms_norm_fp32
 
 
 def fp32_einsum(equation, *operands):
@@ -100,7 +101,7 @@ def store_recurrent_state(dst, src):
 
 def dense_mamba_decode_features(block,residual,state,step,dtype):
     """Single-token recurrence with a real FP32 output before the projection."""
-    x=F.rms_norm(residual.to(dtype),(residual.shape[-1],),block.norm_weight,eps=1e-5)
+    x=rms_norm_fp32(residual.to(dtype),block.norm_weight,eps=1e-5)
     with torch.autocast(device_type=x.device.type,enabled=False):
         features,nxt=step(block.mixer.core,x[:,0],state)
     store_recurrent_state(state,nxt)
@@ -124,7 +125,7 @@ def dense_mamba_decode(block,residual,state,step,dtype,*,feature_graph=dense_mam
 
 def dense_mamba_prefill_features(block,residual,state,prefill,chunk_tokens,dtype):
     """Bounded MIMO graph ending at the FP32 rank contraction, before BF16."""
-    x=F.rms_norm(residual.to(dtype),(residual.shape[-1],),block.norm_weight,eps=1e-5)
+    x=rms_norm_fp32(residual.to(dtype),block.norm_weight,eps=1e-5)
     with torch.autocast(device_type=x.device.type,enabled=False):
         return prefill(block.mixer,x,state,chunk_size=chunk_tokens)
 
@@ -153,7 +154,7 @@ def prefill_mamba_block(block,residual,state,prefill,tile_fn,project_fn,mlp_fn,t
 
 def dense_attention_decode(block,residual,state,p,emit_csa,emit_hca,dtype):
     """Compile attention, both norms, residuals and MLP as one fixed-shape block."""
-    x=F.rms_norm(residual.to(dtype),(residual.shape[-1],),block.norm_weight,eps=1e-5)
+    x=rms_norm_fp32(residual.to(dtype),block.norm_weight,eps=1e-5)
     y=state.static_decode(block.mixer,x,p,emit_csa,emit_hca)
     return residual_mlp(block,residual+y.float(),dtype)
 
@@ -173,7 +174,7 @@ def verified_trajectory(record,maximum,stop):
 
 
 def residual_mlp(block,residual,dtype,packed=False):
-    z=F.rms_norm(residual.to(dtype),(residual.shape[-1],),block.norm2_weight,eps=1e-5)
+    z=rms_norm_fp32(residual.to(dtype),block.norm2_weight,eps=1e-5)
     a,g=(block.mlp_fc1_int8(z) if packed else F.linear(z,block.mlp_fc1_weight)).chunk(2,-1)
     activation=a*F.silu(g)
     return residual+(block.mlp_fc2_int8(activation) if packed else F.linear(activation,block.mlp_fc2_weight)).float()
@@ -524,7 +525,6 @@ class IQSession:
         if prefill_observer is not None and (self.pos or getattr(self.model,'packed_int8',False)):
             raise ValueError('prefill observer requires a fresh dense session')
         vocab=self.model.vocab_size if hasattr(self.model,"vocab_size") else self.model.embedding.shape[0]
-        width=self.model.hidden_size if hasattr(self.model,"hidden_size") else self.model.embedding.shape[1]
         if any(type(i) is not int or not 0<=i<vocab for i in ids): raise ValueError('invalid token ID')
         try:
             with eager_scope(self.device,self.deferred_fusion), precision_scope(self.device), torch.autocast(device_type=self.device.type,dtype=self.dtype,enabled=self.device.type in ('cuda','tpu')):
@@ -560,7 +560,7 @@ class IQSession:
                             if check_finite and not torch.isfinite(x).all().item(): raise FloatingPointError(f'nonfinite block {b.i}')
                             self.trace('layer.ok',layer=b.i,pos=self.pos,tokens=len(ids))
                         continue
-                    norm=F.rms_norm(x.to(self.dtype),(width,),b.norm_weight,eps=1e-5)
+                    norm=rms_norm_fp32(x.to(self.dtype),b.norm_weight,eps=1e-5)
                     if b.i in self.attention_layers:
                         assert state.pos==self.pos
                         with precision_scope(self.device,self.attention_precision):
@@ -582,7 +582,7 @@ class IQSession:
                     if self.trace:
                         if check_finite and not torch.isfinite(x).all().item(): raise FloatingPointError(f'nonfinite block {b.i}')
                         self.trace('layer.ok',layer=b.i,pos=self.pos,tokens=len(ids))
-                hidden=F.rms_norm(x[:,-1].to(self.dtype),(width,),self.model.final_norm,eps=1e-5)
+                hidden=rms_norm_fp32(x[:,-1].to(self.dtype),self.model.final_norm,eps=1e-5)
                 logits=(self.model.head_int8(hidden) if packed else F.linear(hidden,self.model.head)).float().squeeze(0)
             if check_finite and not torch.isfinite(logits).all().item(): raise FloatingPointError('nonfinite logits')
             self.pos+=len(ids)

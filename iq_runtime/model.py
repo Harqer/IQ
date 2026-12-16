@@ -9,6 +9,7 @@ from transformers import AutoTokenizer
 from huggingface_hub import hf_hub_download
 from .config import LAYERS
 from .cache import fp32_einsum, stable_topk, fused_attention_values
+from iq_model.norm import rms_norm_fp32
 
 def path_sha(p):
     with open(p,'rb') as f: return hashlib.file_digest(f,'sha256').hexdigest()
@@ -265,7 +266,7 @@ def build_model(state,device,dtype,*,target,token,artifact_path):
                 self.mixer.requires_grad_(False).to(device)
                 if packed: qcpu.quantize_mamba(self.mixer)
         def forward(self,res,query,target,retrieval):
-            x=F.rms_norm(res.to(dtype),(fcfg['d_model'],),self.norm_weight,eps=1e-5)
+            x=rms_norm_fp32(res.to(dtype),self.norm_weight,eps=1e-5)
             if self.i in LAYERS:
                 y,aux=self.mixer(x,query,target,retrieval)
             else:
@@ -275,7 +276,7 @@ def build_model(state,device,dtype,*,target,token,artifact_path):
                     for piece in x.split(8,dim=1):
                         y,st=parallel_prefill(self.mixer,piece,st,chunk_size=8); ys.append(y)
                 y=torch.cat(ys,1); aux=x.new_zeros(x.shape[0],dtype=torch.float32)
-            res=res+y.float(); z=F.rms_norm(res.to(dtype),(fcfg['d_model'],),self.norm2_weight,eps=1e-5)
+            res=res+y.float(); z=rms_norm_fp32(res.to(dtype),self.norm2_weight,eps=1e-5)
             a,g=F.linear(z,self.mlp_fc1_weight).chunk(2,-1)
             return res+F.linear(a*F.silu(g),self.mlp_fc2_weight).float(),aux
     class Model(nn.Module):
@@ -294,7 +295,7 @@ def build_model(state,device,dtype,*,target,token,artifact_path):
             x=F.embedding(ids,self.embedding).float(); aux=x.new_zeros(ids.shape[0])
             for block in self.blocks:
                 x,a=(recompute(block,x,query,target,retrieval,use_reentrant=False) if self.training else block(x,query,target,retrieval)); aux=aux+a.float()
-            return F.rms_norm(x.to(dtype),(fcfg['d_model'],),self.final_norm,eps=1e-5),aux/6
+            return rms_norm_fp32(x.to(dtype),self.final_norm,eps=1e-5),aux/6
         def attention(self):
             from .training import cpu
             return {str(i):cpu(self.blocks[i-1].mixer.state_dict()) for i in LAYERS}

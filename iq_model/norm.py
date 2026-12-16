@@ -2,6 +2,18 @@ from __future__ import annotations
 
 import torch
 from torch import nn
+from torch.nn import functional as F
+
+
+def rms_norm_fp32(
+    x: torch.Tensor, weight: torch.Tensor | None = None, *, eps: float = 1e-5
+) -> torch.Tensor:
+    """Native FP32 RMSNorm, preserving the caller's input/output dtype boundary."""
+    with torch.autocast(device_type=x.device.type, enabled=False):
+        normalized = F.rms_norm(
+            x.float(), (x.shape[-1],), None if weight is None else weight.float(), eps=eps
+        )
+    return normalized.to(x.dtype)
 
 
 class RMSNorm(nn.Module):
@@ -13,10 +25,7 @@ class RMSNorm(nn.Module):
         self.eps = float(eps)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        input_dtype = x.dtype
-        variance = x.float().pow(2).mean(dim=-1, keepdim=True)
-        normalized = x.float() * torch.rsqrt(variance + self.eps)
-        return (normalized * self.weight.float()).to(input_dtype)
+        return rms_norm_fp32(x, self.weight, eps=self.eps)
 
 
 class HeadRMSNorm(nn.Module):
@@ -38,10 +47,7 @@ class HeadRMSNorm(nn.Module):
             raise ValueError(
                 f"head RMSNorm expected final dimension {self.weight.numel()}, got {x.shape[-1]}"
             )
-        input_dtype = x.dtype
-        variance = x.float().pow(2).mean(dim=-1, keepdim=True)
-        normalized = x.float() * torch.rsqrt(variance + self.eps)
-        return (normalized * self.weight.float()).to(input_dtype)
+        return rms_norm_fp32(x, self.weight, eps=self.eps)
 
 
 class UnweightedRMSNorm(nn.Module):
@@ -54,6 +60,4 @@ class UnweightedRMSNorm(nn.Module):
         self.eps = float(eps)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        input_dtype = x.dtype
-        variance = x.float().pow(2).mean(dim=-1, keepdim=True)
-        return (x.float() * torch.rsqrt(variance + self.eps)).to(input_dtype)
+        return rms_norm_fp32(x, eps=self.eps)
