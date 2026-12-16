@@ -108,6 +108,25 @@ def dense_mamba_decode(block, residual, state, step, dtype):
     return residual_mlp(block,residual+y[:,None].float(),dtype)
 
 
+def dense_mamba_prefill_tile(block,residual,state,prefill,chunk_tokens,dtype):
+    """Capture a bounded MIMO mixer, from input norm to FP32 residual/state."""
+    x=F.rms_norm(residual.to(dtype),(residual.shape[-1],),block.norm_weight,eps=1e-5)
+    with torch.autocast(device_type=x.device.type,enabled=False):
+        y,nxt=prefill(block.mixer,x,state,chunk_size=chunk_tokens)
+    return residual+y.float(),nxt
+
+
+def prefill_mamba_block(block,residual,state,prefill,tile_fn,mlp_fn,tile_tokens,chunk_tokens,dtype):
+    """Schedule bounded compiled tiles; preserve full-prefix MLP GEMM geometry."""
+    dst=state
+    outputs=[]
+    for piece in residual.split(tile_tokens,dim=1):
+        x,state=tile_fn(block,piece,state,prefill,chunk_tokens,dtype)
+        outputs.append(x)
+    store_recurrent_state(dst,state)
+    return mlp_fn(block,outputs[0] if len(outputs)==1 else torch.cat(outputs,1),dtype)
+
+
 def dense_attention_decode(block,residual,state,p,emit_csa,emit_hca,dtype):
     """Compile attention, both norms, residuals and MLP as one fixed-shape block."""
     x=F.rms_norm(residual.to(dtype),(residual.shape[-1],),block.norm_weight,eps=1e-5)
@@ -407,16 +426,21 @@ def fixed_ssd_chunk(fn, size, q, k, v, old_k, old_v, initial, log_a, beta, gamma
 
 class IQSession:
     """Explicit per-request ownership. Failed sessions cannot resume partial writes."""
-    def __init__(self,model,capacity,device,dtype,parallel_prefill,state_type,attention_layers,trace=None,static_decode=False,compile_backend=None,cache_capacity=None,prefill_tile_tokens=64,mamba_compile_backend=None,ssd_compile_backend=None,ssd_chunk_fn=None,attention_precision="HIGHEST",deferred_fusion=False,ssd_chunk_tokens=8):
+    def __init__(self,model,capacity,device,dtype,parallel_prefill,state_type,attention_layers,trace=None,static_decode=False,compile_backend=None,cache_capacity=None,prefill_tile_tokens=64,mamba_compile_backend=None,mamba_prefill_compile_backend=None,ssd_chunk_fn=None,attention_precision="HIGHEST",deferred_fusion=False,ssd_chunk_tokens=8):
         self.model,self.capacity,self.device,self.dtype=model,capacity,device,dtype
         self.parallel_prefill,self.state_type,self.attention_layers=parallel_prefill,state_type,set(attention_layers)
         self.attention_precision=attention_precision; self.deferred_fusion=deferred_fusion
-        self.compiled_ssd_chunk=None
-        if ssd_compile_backend is not None:
-            if ssd_chunk_fn is None: raise ValueError('compiled SSD requires the canonical chunk function')
-            compiled_chunk=compile_inference_graph(ssd_chunk_fn,ssd_compile_backend)
-            self.compiled_ssd_chunk=functools.partial(fixed_ssd_chunk,compiled_chunk,ssd_chunk_tokens)
-            self.parallel_prefill=functools.partial(parallel_prefill,chunk_fn=self.compiled_ssd_chunk)
+        self.mamba_prefill_tile=None
+        self.mamba_prefill_mlp=None
+        if mamba_prefill_compile_backend is not None:
+            if ssd_chunk_fn is None: raise ValueError('compiled Mamba prefill requires the canonical SSD chunk function')
+            if getattr(model,'packed_int8',False): raise ValueError('packed CPU model cannot use compiled Mamba prefill')
+            # Inline the original padded SSD contraction in the larger graph;
+            # do not nest another compiled executable inside this capture.
+            chunk=functools.partial(fixed_ssd_chunk,ssd_chunk_fn,ssd_chunk_tokens)
+            self.parallel_prefill=functools.partial(parallel_prefill,chunk_fn=chunk)
+            self.mamba_prefill_tile=compile_inference_graph(dense_mamba_prefill_tile,mamba_prefill_compile_backend)
+            self.mamba_prefill_mlp=compile_inference_graph(residual_mlp,mamba_prefill_compile_backend)
         self.trace=trace; self.pos=0; self.valid=True; self.states={}; self.static_decode=static_decode
         if type(prefill_tile_tokens) is not int or prefill_tile_tokens not in (8,16,32,64,128): raise ValueError('invalid prefill tile')
         packed=getattr(model,'packed_int8',False)
@@ -456,17 +480,15 @@ class IQSession:
             total+=state.bytes() if isinstance(state,AttentionCache) else sum(v.numel()*v.element_size() for v in (state.angle,state.ssm,state.k,state.v))
         return total
 
-    def close(self): self.valid=False; self.states.clear(); self.mamba_steps.clear(); self.mamba_decode=None; self.attention_decode=None; self.parallel_prefill=None; self.compiled_ssd_chunk=None
+    def close(self): self.valid=False; self.states.clear(); self.mamba_steps.clear(); self.mamba_decode=None; self.attention_decode=None; self.parallel_prefill=None; self.mamba_prefill_tile=None; self.mamba_prefill_mlp=None
 
     @torch.inference_mode()
-    def run(self,ids, *, check_finite=True, prefill_observer=None, ssd_observer=None):
+    def run(self,ids, *, check_finite=True, prefill_observer=None):
         if not self.valid: raise RuntimeError('cache invalidated; create a new session')
         if not ids or self.pos+len(ids)>self.capacity: raise ValueError('invalid input or cache capacity exceeded')
         if self.pos and len(ids)!=1: raise ValueError('decode accepts exactly one token after prefill')
-        if (prefill_observer is not None or ssd_observer is not None) and (self.pos or getattr(self.model,'packed_int8',False)):
+        if prefill_observer is not None and (self.pos or getattr(self.model,'packed_int8',False)):
             raise ValueError('prefill observer requires a fresh dense session')
-        if ssd_observer is not None and self.compiled_ssd_chunk is None:
-            raise ValueError('SSD observer requires compiled SSD')
         vocab=self.model.vocab_size if hasattr(self.model,"vocab_size") else self.model.embedding.shape[0]
         width=self.model.hidden_size if hasattr(self.model,"hidden_size") else self.model.embedding.shape[1]
         if any(type(i) is not int or not 0<=i<vocab for i in ids): raise ValueError('invalid token ID')
@@ -496,6 +518,14 @@ class IQSession:
                             if check_finite and not torch.isfinite(x).all().item(): raise FloatingPointError(f'nonfinite block {b.i}')
                             self.trace('layer.ok',layer=b.i,pos=self.pos,tokens=len(ids))
                         continue
+                    if b.i not in self.attention_layers and not self.pos and self.mamba_prefill_tile is not None:
+                        x=prefill_mamba_block(b,x,state,self.parallel_prefill,self.mamba_prefill_tile,self.mamba_prefill_mlp,
+                                              self.prefill_tile_tokens,self.ssd_chunk_tokens,self.dtype)
+                        if prefill_observer is not None: prefill_observer(b,residual,x)
+                        if self.trace:
+                            if check_finite and not torch.isfinite(x).all().item(): raise FloatingPointError(f'nonfinite block {b.i}')
+                            self.trace('layer.ok',layer=b.i,pos=self.pos,tokens=len(ids))
+                        continue
                     norm=F.rms_norm(x.to(self.dtype),(width,),b.norm_weight,eps=1e-5)
                     if b.i in self.attention_layers:
                         assert state.pos==self.pos
@@ -512,17 +542,7 @@ class IQSession:
                                 y,nxt=recurrent_step(b.mixer,norm,state)
                                 store_recurrent_state(state,nxt)
                             else:
-                                prefill=self.parallel_prefill
-                                if ssd_observer is not None:
-                                    chunk_index=0
-                                    def observed_chunk(*args):
-                                        nonlocal chunk_index
-                                        actual=self.compiled_ssd_chunk(*args)
-                                        ssd_observer(b.i,chunk_index,args,actual)
-                                        chunk_index+=1
-                                        return actual
-                                    prefill=functools.partial(prefill,chunk_fn=observed_chunk)
-                                y=prefill_recurrent(b.mixer,norm,state,prefill,self.prefill_tile_tokens,self.ssd_chunk_tokens)
+                                y=prefill_recurrent(b.mixer,norm,state,self.parallel_prefill,self.prefill_tile_tokens,self.ssd_chunk_tokens)
                     x=residual_mlp(b,x+y.float(),self.dtype,packed)
                     if prefill_observer is not None: prefill_observer(b,residual,x)
                     if self.trace:

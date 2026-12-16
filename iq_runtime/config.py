@@ -28,7 +28,7 @@ class Settings:
     compile_attention: bool = True # TPU full-graph; T4 uses native ATen CUDA
     compile_mamba_decode: Optional[bool] = None # auto: TPU on; T4 native ATen; parity required
     tpu_deferred_fusion: bool = True
-    compile_ssd: bool = True
+    compile_ssd: bool = True # TPU bounded Mamba prefill, including the SSD contraction
     tpu_attention_precision: str = "HIGHEST" # one precision contract for all compiled inference
     tpu_prefill_tile_tokens: int = 8 # match checkpoint trainer projection geometry by default
     tpu_ssd_chunk_tokens: int = 8 # match checkpoint trainer SSD geometry by default
@@ -84,7 +84,7 @@ class Settings:
                     ssd_chunk_tokens=self.tpu_ssd_chunk_tokens if tpu else 8,
                     mamba_compile_backend=native if self.compile_mamba_decode is not False else None,
                     compile_backend=native if self.compile_attention else None,
-                    ssd_compile_backend=native if self.compile_ssd else None,
+                    mamba_prefill_compile_backend=native if self.compile_ssd else None,
                     attention_precision=self.tpu_attention_precision if tpu else 'HIGHEST',
                     deferred_fusion=tpu and self.tpu_deferred_fusion)
 

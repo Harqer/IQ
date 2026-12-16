@@ -1,7 +1,7 @@
 """Same-input production prefill and decode qualification without mutating a live session."""
 import copy
 import torch
-from .cache import dense_mamba_decode, dense_attention_decode, residual_mlp, fixed_ssd_chunk, prefill_recurrent
+from .cache import dense_mamba_decode, dense_attention_decode, dense_mamba_prefill_tile, prefill_mamba_block, residual_mlp, fixed_ssd_chunk
 from .backend import eager_scope, precision_scope
 from torch.nn import functional as F
 
@@ -69,45 +69,76 @@ def compare_ssd_paths(label, actual, args, eager_chunk, tile_size, check):
 
 
 @torch.inference_mode()
-def compare_mamba_prefill_modes(session,block,residual,observed,query,target,retrieval,eager_prefill,check):
-    """Localize a failed block on identical materialized inputs, not a new token trajectory.
+def verify_mamba_prefill_graph(device,dtype,policy,atol,rtol):
+    """Exercise the real compiled prefill entry points before checkpoint download."""
+    from types import SimpleNamespace
+    from torch import nn
+    from .cache import IQSession
+    from .model import parallel_chunk,parallel_prefill
+    from iq_model.state.mamba3_cpu import CPUConfig,CPUMamba3State,Mamba3CPU
+    cfg=CPUConfig(32,1,d_state=16,headdim=16)
+    tile=policy['prefill_tile_tokens']; chunk=policy['ssd_chunk_tokens']
+    length=tile+max(1,tile-2)
+    generator=torch.Generator(device='cpu').manual_seed(71)
+    def weight(*shape): return (torch.randn(*shape,generator=generator)*.1).to(dtype)
+    with torch.random.fork_rng(devices=[]):
+        block=nn.Module(); block.i=1
+        block.mixer=Mamba3CPU(cfg,dtype=dtype,device='cpu')
+        block.mixer.core.in_proj.weight.copy_(weight(*block.mixer.core.in_proj.weight.shape))
+        block.mixer.core.out_proj.weight.copy_(weight(*block.mixer.core.out_proj.weight.shape))
+        for name,value in [('norm_weight',torch.ones(32,dtype=dtype)),('norm2_weight',torch.ones(32,dtype=dtype)),
+                           ('mlp_fc1_weight',weight(64,32)),('mlp_fc2_weight',weight(32,32))]:
+            block.register_buffer(name,value)
+        block.to(device).eval()
+    model=SimpleNamespace(blocks=[block],embedding=weight(length+2,32).to(device),
+                          head=weight(length+2,32).to(device),final_norm=torch.ones(32,device=device,dtype=dtype))
+    def new(backend):
+        return IQSession(model,length+1,device,dtype,parallel_prefill,CPUMamba3State,[],
+                         mamba_prefill_compile_backend=backend,ssd_chunk_fn=parallel_chunk,
+                         prefill_tile_tokens=tile,ssd_chunk_tokens=chunk,deferred_fusion=policy['deferred_fusion'])
+    compiled=new(policy['mamba_prefill_compile_backend']); eager=new(None)
+    try:
+        ids=list(range(1,length+1))
+        actual=compiled.run(ids).cpu(); expected=eager.run(ids).cpu()
+        torch.testing.assert_close(actual,expected,atol=atol,rtol=rtol)
+        for name in ('angle','ssm','k','v'):
+            a=getattr(compiled.states[1],name).cpu(); b=getattr(eager.states[1],name).cpu()
+            if not torch.isfinite(a).all() or not torch.isfinite(b).all():
+                raise FloatingPointError('nonfinite prefill startup state: '+name)
+            torch.testing.assert_close(a,b,atol=atol,rtol=rtol)
+        if compiled.pos!=length or compiled.states[1].ssm.dtype!=torch.float32 or compiled.states[1].angle.dtype!=torch.float32:
+            raise RuntimeError('compiled Mamba prefill startup state contract failed')
+        return {'tile_tokens':tile,'ssd_chunk_tokens':chunk,'prompt_tokens':length,'state':'fp32','parity':True}
+    finally:
+        compiled.close();eager.close()
 
-    Strict eager is diagnostic only. Each variant completes before switching
-    modes. Projection hooks are a separate replay because retaining tensors
-    can itself change TorchTPU's deferred graph partitioning.
+
+@torch.inference_mode()
+def compare_mamba_prefill_modes(session,block,residual,observed,query,target,retrieval,check):
+    """Compare the actual compiled tile, same-geometry eager tile, and full-prefix oracle.
+
+    Do not attach hooks inside a full-graph executable. Strict eager is diagnostic
+    only; each output materializes before changing execution mode.
     """
     device,dtype=session.device,session.dtype
     residual=residual.to(device)
     label=f'prefill_modes_block_{block.i}'
-    def run(route,deferred,probe=False):
-        captures={}; handles=[]
-        if probe:
-            def capture(name):
-                def hook(module,args,out):
-                    captures.setdefault(name,[]).append((args[0],out))
-                return hook
-            for name in ('in_proj','out_proj'):
-                handles.append(getattr(block.mixer.core,name).register_forward_hook(capture(name)))
-        try:
-            with eager_scope(device,deferred),precision_scope(device),torch.autocast(device_type=device.type,dtype=dtype,enabled=device.type in ('cuda','tpu')):
-                if route=='reference':
-                    output,_=block(residual,query,target,retrieval)
-                else:
-                    state=session.state_type.create(residual.shape[0],block.mixer.config,device=device,kv_dtype=dtype)
-                    norm=F.rms_norm(residual.to(dtype),(residual.shape[-1],),block.norm_weight,eps=1e-5)
-                    with torch.autocast(device_type=device.type,enabled=False):
-                        prefill=session.parallel_prefill if route=='compiled' else eager_prefill
-                        y=prefill_recurrent(block.mixer,norm,state,prefill,session.prefill_tile_tokens,session.ssd_chunk_tokens)
-                    output=residual_mlp(block,residual+y.float(),dtype)
-                output=output.cpu()
-                captures={name:[(x.cpu(),y.cpu()) for x,y in values] for name,values in captures.items()}
-            return output,captures
-        finally:
-            for handle in handles: handle.remove()
+    if session.mamba_prefill_tile is None:
+        raise ValueError('mode comparison requires compiled Mamba prefill')
+    def run(route,deferred):
+        with eager_scope(device,deferred),precision_scope(device),torch.autocast(device_type=device.type,dtype=dtype,enabled=device.type in ('cuda','tpu')):
+            if route=='reference':
+                output,_=block(residual,query,target,retrieval)
+            else:
+                state=session.state_type.create(residual.shape[0],block.mixer.config,device=device,kv_dtype=dtype)
+                tile,mlp=(session.mamba_prefill_tile,session.mamba_prefill_mlp) if route=='compiled' else (dense_mamba_prefill_tile,residual_mlp)
+                output=prefill_mamba_block(block,residual,state,session.parallel_prefill,tile,mlp,
+                                           session.prefill_tile_tokens,session.ssd_chunk_tokens,dtype)
+            return output.cpu()
     results={}
     for deferred,mode in ((True,'fused'),(False,'strict')):
         for route in ('reference','compiled','eager_cache'):
-            results[mode,route]=run(route,deferred)[0]
+            results[mode,route]=run(route,deferred)
         ref=results[mode,'reference']; compiled=results[mode,'compiled']; eager=results[mode,'eager_cache']
         check(label+'_'+mode+'_compiled_vs_reference',compiled,ref)
         check(label+'_'+mode+'_eager_cache_vs_reference',eager,ref)
@@ -115,14 +146,3 @@ def compare_mamba_prefill_modes(session,block,residual,observed,query,target,ret
     for route in ('reference','compiled','eager_cache'):
         check(label+'_'+route+'_fused_vs_strict',results['fused',route],results['strict',route])
     check(label+'_isolated_vs_observed',results['fused' if session.deferred_fusion else 'strict','compiled'],observed.cpu())
-    # Examine projection boundaries only for modes that reproduce the error.
-    for deferred,mode in ((True,'fused'),(False,'strict')):
-        if torch.equal(results[mode,'compiled'],results[mode,'reference']): continue
-        a,ap=run('compiled',deferred,True); b,bp=run('reference',deferred,True)
-        check(label+'_'+mode+'_instrumented_compiled_vs_unobserved',a,results[mode,'compiled'])
-        check(label+'_'+mode+'_instrumented_reference_vs_unobserved',b,results[mode,'reference'])
-        for name in ('in_proj','out_proj'):
-            if len(ap[name])!=len(bp[name]): raise RuntimeError('Projection tile count changed: '+name)
-            for i,((ax,ay),(bx,by)) in enumerate(zip(ap[name],bp[name])):
-                check(f'{label}_{mode}_{name}_{i}_input',ax,bx)
-                check(f'{label}_{mode}_{name}_{i}_output',ay,by)

@@ -1,63 +1,136 @@
-"""Verify the actual session observer and isolate injected compiler-only errors."""
+"""Exercise the actual compiled Mamba prefill boundary and SSD error controls."""
 import types
+import functools
 import unittest
+from unittest.mock import patch
 import torch
 from torch import nn
+from torch.nn import functional as F
 from iq_durable_fixture import ctx
-from iq_runtime.cache import IQSession
-from iq_runtime.qualification import compare_ssd_paths
-
-class State:
-    @classmethod
-    def create(cls,batch,config,device,kv_dtype):
-        st=cls(); b=batch; n=config.nheads; p=config.headdim; s=config.d_state; r=config.mimo_rank
-        st.angle=torch.zeros(b,n,config.num_rope_angles,device=device)
-        st.ssm=torch.zeros(b,n,p,s,device=device)
-        st.k=torch.zeros(b,r,n,s,device=device,dtype=kv_dtype)
-        st.v=torch.zeros(b,n,p,device=device,dtype=kv_dtype)
-        return st
-
-class Core:
-    def step(self,*args): raise AssertionError('unexpected decode')
+import test_iq_durable_decay
+from iq_model.state.mamba3_cpu import CPUConfig, CPUMamba3State, Mamba3CPU
+from iq_runtime.cache import (IQSession, compile_inference_graph, dense_mamba_prefill_tile,
+                              fixed_ssd_chunk, prefill_mamba_block, residual_mlp)
+from iq_runtime.model import parallel_chunk, parallel_prefill
+from iq_runtime.qualification import compare_ssd_paths, verify_mamba_prefill_graph
 
 
-def prefill(mixer,x,state,chunk_size,*,chunk_fn):
-    b,t,d=x.shape; v=x.reshape(b,t,2,4); q=v.unsqueeze(2).expand(b,t,4,2,4)
-    a=x.new_full((b,t,2),-.1); gamma=torch.full_like(a,.2); beta=torch.full_like(a,.1)
-    args=(q,q,v,state.k,state.v,state.ssm,a,beta,gamma,x.new_ones(2,4,4))
-    out,ssm=chunk_fn(*args)
-    result=State(); result.angle=state.angle.clone(); result.ssm=ssm; result.k=q[:,-1].contiguous(); result.v=v[:,-1].contiguous()
-    return out.sum(2).reshape(b,t,d).to(x.dtype),result
-
-class SSDDiagnosticTests(unittest.TestCase):
-    @torch.inference_mode()
-    def test_session_uses_real_production_chunk_observer_and_preserves_result(self):
+class PrefillCompilationTests(unittest.TestCase):
+    @staticmethod
+    @torch.no_grad()
+    def fixture(dtype):
         torch.manual_seed(42)
-        c=types.SimpleNamespace(nheads=2,headdim=4,d_state=4,mimo_rank=4,num_rope_angles=1)
-        block=nn.Module();block.i=1;block.mixer=types.SimpleNamespace(config=c,core=Core())
-        for name,value in [('norm_weight',torch.ones(8)),('norm2_weight',torch.ones(8)),('mlp_fc1_weight',torch.randn(16,8)*.1),('mlp_fc2_weight',torch.randn(8,8)*.1)]:
-            block.register_buffer(name,value)
-        model=types.SimpleNamespace(blocks=[block],embedding=torch.randn(32,8)*.1,head=torch.randn(32,8)*.1,final_norm=torch.ones(8))
+        cfg=CPUConfig(16,2,d_state=8,headdim=8)
+        blocks=[]
+        for i in (1,2):
+            block=nn.Module(); block.i=i
+            block.mixer=Mamba3CPU(cfg,layer_idx=i-1,dtype=dtype,device='cpu')
+            block.mixer.core.in_proj.weight.normal_(std=.12)
+            block.mixer.core.out_proj.weight.normal_(std=.12)
+            for name,value in [('norm_weight',torch.ones(16)),('norm2_weight',torch.ones(16)),
+                               ('mlp_fc1_weight',torch.randn(32,16)*.1),('mlp_fc2_weight',torch.randn(16,16)*.1)]:
+                block.register_buffer(name,value.to(dtype))
+            blocks.append(block)
+        return types.SimpleNamespace(blocks=blocks,embedding=(torch.randn(40,16)*.1).to(dtype),
+                                     head=(torch.randn(40,16)*.1).to(dtype),final_norm=torch.ones(16,dtype=dtype))
+
+    @torch.inference_mode()
+    def test_fullgraph_mixer_and_mlp_on_real_mamba_prefill(self):
+        for dtype in (torch.float32,torch.bfloat16):
+            torch.compiler.reset()
+            model=self.fixture(dtype)
+            def new(backend):
+                return IQSession(model,40,torch.device('cpu'),dtype,parallel_prefill,CPUMamba3State,[],
+                                 mamba_prefill_compile_backend=backend,ssd_chunk_fn=parallel_chunk,prefill_tile_tokens=8)
+            for length in (6,8,17):
+                with self.subTest(dtype=dtype,length=length):
+                    with patch('iq_runtime.cache.compile_inference_graph',wraps=compile_inference_graph) as compile:
+                        compiled=new('aot_eager')
+                    self.assertEqual([c.args[0] for c in compile.call_args_list],[dense_mamba_prefill_tile,residual_mlp])
+                    eager=new(None)
+                    addresses={i: tuple(getattr(st,k).data_ptr() for k in ('angle','ssm','k','v')) for i,st in compiled.states.items()}
+                    ids=list(range(1,length+1))
+                    try:
+                        expected=eager.run(ids); actual=compiled.run(ids)
+                        # Small BF16 differences between distinct GEMM geometries
+                        # are assessed at least as tightly as the live parity gate.
+                        torch.testing.assert_close(actual,expected,atol=.005 if dtype==torch.bfloat16 else 1e-5,rtol=.01 if dtype==torch.bfloat16 else 2e-5)
+                        self.assertEqual(compiled.pos,length)
+                        for i in addresses:
+                            for k in ('angle','ssm','k','v'):
+                                a,b=getattr(compiled.states[i],k),getattr(eager.states[i],k)
+                                self.assertEqual(a.dtype,b.dtype)
+                                torch.testing.assert_close(a,b,atol=1e-5,rtol=2e-5)
+                            self.assertEqual(addresses[i],tuple(getattr(compiled.states[i],k).data_ptr() for k in ('angle','ssm','k','v')))
+                            self.assertEqual(compiled.states[i].ssm.dtype,torch.float32)
+                            self.assertEqual(compiled.states[i].angle.dtype,torch.float32)
+                        # Both sessions must consume the real final-token state.
+                        torch.testing.assert_close(compiled.run([length+1]),eager.run([length+1]),
+                                                   atol=.005 if dtype==torch.bfloat16 else 1e-5,
+                                                   rtol=.01 if dtype==torch.bfloat16 else 2e-5)
+                    finally:compiled.close();eager.close()
+        torch.compiler.reset()
+
+    @torch.inference_mode()
+    def test_compiled_block_against_independent_fp64_scan_with_nonzero_boundary(self):
+        torch.compiler.reset()
+        dtype=torch.float32
+        block=self.fixture(dtype).blocks[0]
+        cfg=block.mixer.config
+        torch.manual_seed(9)
+        residual=torch.randn(1,13,16)*.1
+        initial=CPUMamba3State.create(1,cfg,device='cpu',kv_dtype=dtype)
+        for key in ('angle','ssm','k','v'):
+            getattr(initial,key).normal_(std=.1)
+        actual_state=initial.clone_state()
+        padded=functools.partial(parallel_prefill,chunk_fn=functools.partial(fixed_ssd_chunk,parallel_chunk,8))
+        actual=prefill_mamba_block(block,residual,actual_state,padded,
+                                   compile_inference_graph(dense_mamba_prefill_tile,'aot_eager'),
+                                   compile_inference_graph(residual_mlp,'aot_eager'),8,8,dtype)
+        # Independent FP64 per-token state recurrence, with the original
+        # full-prefix normalization and MLP and no padded logical tokens.
+        norm=F.rms_norm(residual,(16,),block.norm_weight,eps=1e-5)
+        state=initial.clone_state();outputs=[]
+        for piece in norm.split(8,dim=1):
+            y,state=parallel_prefill(block.mixer,piece,state,8,chunk_fn=test_iq_durable_decay.DecayTests.oracle)
+            outputs.append(y)
+        ref_residual=residual+torch.cat(outputs,1).float()
+        a,g=F.linear(F.rms_norm(ref_residual,(16,),block.norm2_weight,eps=1e-5),block.mlp_fc1_weight).chunk(2,-1)
+        expected=ref_residual+F.linear(a*F.silu(g),block.mlp_fc2_weight)
+        torch.testing.assert_close(actual,expected,atol=1e-5,rtol=2e-5)
+        for key in ('angle','ssm','k','v'):
+            torch.testing.assert_close(getattr(actual_state,key),getattr(state,key),atol=1e-5,rtol=2e-5)
+        torch.compiler.reset()
+
+    def test_startup_probe_runs_the_actual_graph_before_checkpoint_recovery(self):
+        from iq_runtime.config import Settings
+        torch.compiler.reset()
+        policy=Settings().inference_policy('tpu')
+        policy.update(mamba_prefill_compile_backend='aot_eager',deferred_fusion=False)
+        evidence=verify_mamba_prefill_graph(torch.device('cpu'),torch.bfloat16,policy,.05,.01)
+        self.assertEqual(evidence,{'tile_tokens':8,'ssd_chunk_tokens':8,'prompt_tokens':14,'state':'fp32','parity':True})
+        torch.compiler.reset()
+
+    @torch.inference_mode()
+    def test_ssd_math_oracle_negative_control_for_partial_tile(self):
+        torch.manual_seed(7)
         fn=ctx['parallel_chunk']
-        def new():return IQSession(model,32,torch.device('cpu'),torch.float32,prefill,State,[],ssd_compile_backend='aot_eager',ssd_chunk_fn=fn,prefill_tile_tokens=8)
-        a,b=new(),new();seen=[];observed=[]
-        def check(label,x,y):seen.append((label,float((x-y).abs().max())))
-        def observer(layer,index,args,actual):
-            observed.append((layer,index,args,actual))
-            compare_ssd_paths('test',actual,args,fn,8,check)
-        try:
-            ids=list(range(1,12));expected=a.run(ids);actual=b.run(ids,ssd_observer=observer)
-            torch.testing.assert_close(expected,actual,atol=0,rtol=0)
-            self.assertEqual([(l,i) for l,i,_,_ in observed],[(1,0),(1,1)])
-            self.assertEqual(len(seen),8);self.assertTrue(all(x[1]<1e-5 for x in seen))
-            torch.testing.assert_close(a.states[1].ssm,b.states[1].ssm,atol=0,rtol=0)
-            with self.assertRaisesRegex(ValueError,'fresh dense session'):b.run([12],ssd_observer=observer)
-            _,_,args,actual=observed[-1];seen.clear()
-            compare_ssd_paths('bad',(actual[0]+.25,actual[1]),args,fn,8,check)
-            errors=dict(seen)
-            self.assertGreater(errors['bad_compiled_vs_padded_eager_output'],.2)
-            self.assertLess(errors['bad_padded_vs_unpadded_eager_output'],1e-5)
-            self.assertLess(errors['bad_compiled_vs_padded_eager_state'],1e-5)
-        finally:a.close();b.close()
+        b,t,r,n,s,p=1,3,4,2,4,4
+        q,k=torch.randn(b,t,r,n,s),torch.randn(b,t,r,n,s)
+        v,pk,pv=torch.randn(b,t,n,p),torch.randn(b,r,n,s),torch.randn(b,n,p)
+        ss=torch.randn(b,n,p,s);log_a=-torch.rand(b,t,n)
+        beta,gamma=torch.rand(b,t,n)*.1,torch.rand(b,t,n)*.1
+        mx=torch.randn(n,r,p)
+        args=(q,k,v,pk,pv,ss,log_a,beta,gamma,mx)
+        actual=fixed_ssd_chunk(fn,8,*args)
+        seen={}
+        def check(label,x,y):seen[label]=float((x-y).abs().max())
+        compare_ssd_paths('good',actual,args,fn,8,check)
+        self.assertTrue(all(x<1e-5 for x in seen.values()))
+        seen.clear()
+        compare_ssd_paths('bad',(actual[0]+.25,actual[1]),args,fn,8,check)
+        self.assertGreater(seen['bad_compiled_vs_padded_eager_output'],.2)
+        self.assertLess(seen['bad_padded_vs_unpadded_eager_output'],1e-5)
+        self.assertLess(seen['bad_compiled_vs_padded_eager_state'],1e-5)
 
 if __name__=='__main__':unittest.main()

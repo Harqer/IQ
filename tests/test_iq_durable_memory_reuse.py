@@ -60,7 +60,7 @@ class MemoryReuseTests(unittest.TestCase):
                     torch.testing.assert_close(fn(*args),expected,atol=0,rtol=0)
 
     def test_backend_policy_and_compiler_options(self):
-        keys=('compile_backend','mamba_compile_backend','ssd_compile_backend')
+        keys=('compile_backend','mamba_compile_backend','mamba_prefill_compile_backend')
         for target,native in (('tpu','tpu'),('cuda',None),('cpu_int8',None)):
             self.assertEqual(tuple(Settings().inference_policy(target)[key] for key in keys),(native,)*3)
             settings=Settings(compile_attention=False,compile_mamba_decode=False,compile_ssd=False)

@@ -7,9 +7,9 @@ import torch
 from torch import nn
 from torch.nn import functional as F
 from iq_runtime.backend import eager_scope
-from iq_runtime.cache import residual_mlp
+from iq_runtime.cache import dense_mamba_prefill_tile, residual_mlp
 from iq_runtime.qualification import compare_mamba_prefill_modes
-from test_iq_durable_ssd_diagnostic import State
+from iq_model.state.mamba3_cpu import CPUMamba3State
 
 
 class FusionTests(unittest.TestCase):
@@ -25,7 +25,7 @@ class FusionTests(unittest.TestCase):
             self.assertEqual(tpu.set_eager_mode.call_count,2)
 
     @torch.inference_mode()
-    def test_mode_probe_separates_fusion_from_cache_and_locates_projection(self):
+    def test_mode_probe_separates_fusion_from_same_geometry_eager(self):
         torch.manual_seed(16)
         mode=[False]
         @contextlib.contextmanager
@@ -53,7 +53,11 @@ class FusionTests(unittest.TestCase):
             h=mixer.core.in_proj(x)
             if mode[0]:h=h+.25
             return mixer.core.out_proj(h),state
-        session=types.SimpleNamespace(device=torch.device('cpu'),dtype=torch.float32,state_type=State,parallel_prefill=compiled,prefill_tile_tokens=8,ssd_chunk_tokens=8,deferred_fusion=True)
+        def compiled_tile(block,residual,state,prefill,chunk_tokens,dtype):
+            return dense_mamba_prefill_tile(block,residual,state,compiled,chunk_tokens,dtype)
+        session=types.SimpleNamespace(device=torch.device('cpu'),dtype=torch.float32,state_type=CPUMamba3State,
+            parallel_prefill=prefill,mamba_prefill_tile=compiled_tile,mamba_prefill_mlp=residual_mlp,
+            prefill_tile_tokens=8,ssd_chunk_tokens=8,deferred_fusion=True)
         norm=F.rms_norm(residual,(8,),block.norm_weight,eps=1e-5)
         with scope(session.device,True):
             y,_=compiled(block.mixer,norm,None,8)
@@ -61,15 +65,14 @@ class FusionTests(unittest.TestCase):
         errors={}
         def check(label,a,b):errors[label]=float((a-b).abs().max())
         with patch('iq_runtime.qualification.eager_scope',scope):
-            compare_mamba_prefill_modes(session,block,residual,observed,None,None,None,prefill,check)
+            compare_mamba_prefill_modes(session,block,residual,observed,None,None,None,check)
         prefix='prefill_modes_block_19_'
         self.assertGreater(errors[prefix+'fused_compiled_vs_reference'],0)
         self.assertEqual(errors[prefix+'strict_compiled_vs_reference'],0)
         self.assertEqual(errors[prefix+'fused_eager_cache_vs_reference'],0)
         self.assertEqual(errors[prefix+'isolated_vs_observed'],0)
-        self.assertEqual(errors[prefix+'fused_in_proj_0_output'],0)
-        self.assertGreater(errors[prefix+'fused_out_proj_0_input'],0)
-        self.assertEqual(errors[prefix+'fused_instrumented_compiled_vs_unobserved'],0)
+        self.assertGreater(errors[prefix+'fused_compiled_vs_eager_cache'],0)
+        self.assertFalse(any('instrumented' in key for key in errors))
         torch.testing.assert_close(residual,original,atol=0,rtol=0)
         self.assertFalse(mode[0])
         self.assertFalse(block.mixer.core.in_proj._forward_hooks)

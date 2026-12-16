@@ -14,7 +14,7 @@ class RootResolutionTests(unittest.TestCase):
     def test_precision_contract_rejects_split_policy(self):
         p=Settings().inference_policy('tpu')
         self.assertEqual((p['attention_precision'],p['prefill_tile_tokens'],p['ssd_chunk_tokens']),('HIGHEST',8,8))
-        self.assertEqual((p['compile_backend'],p['mamba_compile_backend'],p['ssd_compile_backend']),('tpu',)*3)
+        self.assertEqual((p['compile_backend'],p['mamba_compile_backend'],p['mamba_prefill_compile_backend']),('tpu',)*3)
         with self.assertRaises(ValueError): Settings(tpu_attention_precision='HIGH')
 
     def test_precision_probe_and_negative_controls(self):

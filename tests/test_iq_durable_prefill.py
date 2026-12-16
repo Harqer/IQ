@@ -46,7 +46,7 @@ class PrefillTests(unittest.TestCase):
             i=4
             def __call__(self,x,*args):return x+1,None
         x=torch.zeros(1,2,3)
-        def diagnostic(ids,prefill_observer,ssd_observer=None):
+        def diagnostic(ids,prefill_observer):
             prefill_observer(Block(),x,x+2)
             return live.run.return_value
         diag.run.side_effect=diagnostic
@@ -58,7 +58,7 @@ class PrefillTests(unittest.TestCase):
                 self.assertEqual(label,'prefill_block_4_same_input')
                 torch.testing.assert_close(a,x+2);torch.testing.assert_close(b,x+1)
             return False
-        ns=dict(TARGET="cpu",policy={"ssd_compile_backend":None},make_session=Mock(side_effect=[live,diag]),ids=[1,2],MAX_NEW_TOKENS=1,device=torch.device('cpu'),torch=torch,reference_logits=lambda _:torch.tensor([1.,0.]),check_close=Mock(side_effect=check),event=Mock(),redact=str)
+        ns=dict(TARGET="cpu",policy={"mamba_prefill_compile_backend":None},make_session=Mock(side_effect=[live,diag]),ids=[1,2],MAX_NEW_TOKENS=1,device=torch.device('cpu'),torch=torch,reference_logits=lambda _:torch.tensor([1.,0.]),check_close=Mock(side_effect=check),event=Mock(),redact=str)
         exec(compile(ast.fix_missing_locations(ast.Module(body=[node],type_ignores=[])),str(path),'exec'),ns)
         with self.assertRaises(AssertionError) as caught:ns['qualify_live_prefill']()
         self.assertIs(caught.exception,gate_error)

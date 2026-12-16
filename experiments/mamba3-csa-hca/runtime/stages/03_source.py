@@ -31,8 +31,12 @@ with stage('source_and_accelerator'):
                 torch.testing.assert_close((a.float()@a.float()).cpu(),torch.full((2,2),180000.),rtol=1e-5,atol=1.)
         del a
         if SETTINGS.mode=='inference':
-            compiled='tpu' if TARGET=='tpu' and any(SETTINGS.inference_policy(TARGET)[k] for k in ('compile_backend','mamba_compile_backend','ssd_compile_backend')) else None
+            compiled='tpu' if TARGET=='tpu' and any(SETTINGS.inference_policy(TARGET)[k] for k in ('compile_backend','mamba_compile_backend','mamba_prefill_compile_backend')) else None
             event('hardware.precision_verified',**precision_probe(device,backend=compiled,compute_dtype=dtype))
+            prefill_policy=SETTINGS.inference_policy(TARGET)
+            if prefill_policy['mamba_prefill_compile_backend']:
+                from iq_runtime.qualification import verify_mamba_prefill_graph
+                event('hardware.mamba_prefill_graph_verified',**verify_mamba_prefill_graph(device,dtype,prefill_policy,PARITY_ATOL,PARITY_RTOL))
             if TARGET=='cuda':
                 from iq_runtime.cuda_reduction import verify_token_reduction
                 verify_token_reduction(device)
