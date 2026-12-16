@@ -4,32 +4,17 @@ from torch import nn
 from torch.nn import functional as F
 from transformers import AutoTokenizer
 from huggingface_hub import hf_hub_download as _hf_download
-from iq_runtime.backend import initialize,precision_scope,precision_probe
+from iq_runtime.backend import initialize,precision_scope,precision_probe,compile_inference_graph
 with stage('source_and_accelerator'):
     acc=initialize(TARGET); device,dtype=acc.device,acc.dtype
-    if COMPILER_RESTORE is not None and TARGET=='cuda':
-        try:
-            if not hasattr(torch.compiler,'load_cache_artifacts'): raise RuntimeError('Public CUDA cache import API unavailable')
-            info=torch.compiler.load_cache_artifacts(COMPILER_RESTORE.read_bytes())
-            if info is None: raise RuntimeError('Native CUDA cache import rejected')
-            event('compiler.cache.restored',key=COMPILER_KEY)
-        except Exception as exc: event('compiler.cache.restore_error',detail=redact(str(exc)))
     def persist_compiler(label):
         if DURABLE is None or COMPILER_KEY is None: return
         try:
             acc.sync()
             path=WORK/'compiler-payload.bin'
             limit=SETTINGS.compiler_cache_max_mib*1024**2
-            if TARGET=='tpu':
-                count=archive_tree(COMPILER_ROOT,path,limit)
-                if not count: return
-            else:
-                if not hasattr(torch.compiler,'save_cache_artifacts'): return
-                result=torch.compiler.save_cache_artifacts()
-                if result is None: return
-                blob,_=result
-                if not blob or len(blob)>limit: raise RuntimeError('CUDA native cache exceeds size limit or is empty')
-                path.write_bytes(blob); count=1
+            count=archive_tree(COMPILER_ROOT,path,limit)
+            if not count: return
             from iq_runtime.persistence import digest
             previous=DURABLE.latest('compiler',COMPILER_KEY,limit+16*1024**2)
             if previous and previous['sha256']==digest(path): return
@@ -45,8 +30,13 @@ with stage('source_and_accelerator'):
             with torch.autocast(device_type=device.type,enabled=False):
                 torch.testing.assert_close((a.float()@a.float()).cpu(),torch.full((2,2),180000.),rtol=1e-5,atol=1.)
         del a
-        if TARGET=='tpu' and SETTINGS.mode=='inference':
-            event('hardware.precision_verified',**precision_probe(device))
+        if SETTINGS.mode=='inference':
+            compiled='tpu' if TARGET=='tpu' and any(SETTINGS.inference_policy(TARGET)[k] for k in ('compile_backend','mamba_compile_backend','ssd_compile_backend')) else None
+            event('hardware.precision_verified',**precision_probe(device,backend=compiled,compute_dtype=dtype))
+            if TARGET=='cuda':
+                from iq_runtime.cuda_reduction import verify_token_reduction
+                verify_token_reduction(device)
+                event('hardware.cuda_token_reduction_verified',architecture='sm75',threads=256)
     free,total=acc.info()
     event('hardware',**acc.identity(),free_bytes=free,total_bytes=total,available_ram=psutil.virtual_memory().available)
     if free<7*1024**3: raise MemoryError('Need at least 7 GiB free accelerator memory before model recovery')

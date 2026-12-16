@@ -15,7 +15,7 @@ with zipfile.ZipFile(bundle,'w',zipfile.ZIP_DEFLATED) as z:
         if q.exists(): z.write(q,arcname=name)
     if state['state']!='failed':
         for q in WORK.glob('phase-*.json'): z.write(q,arcname=q.name)
-    for folder in ('xprof','compiler-trace'):
+    for folder in ('xprof','cuda-profile','compiler-trace'):
         for q in (WORK/folder).rglob('*'):
             if q.is_file() and not q.is_symlink(): z.write(q,arcname=str(q.relative_to(WORK)))
 if globals().get('DURABLE') is not None:

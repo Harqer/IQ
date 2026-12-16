@@ -18,12 +18,13 @@ if SETTINGS.mode=='inference' and TARGET!='cpu_int8':
 
     def make_session(capacity,trace=None):
         # Use the same allocation bucket for all sessions; avoid specializing on prompt length.
-        alloc=MAX_CONTEXT if TARGET=='tpu' else capacity
+        static_attention=TARGET=='tpu' or policy['compile_backend'] is not None
+        alloc=MAX_CONTEXT if static_attention else capacity
         estimate=memory_admission(model,alloc,dtype,LAYERS)
         free,total=acc.info()
         if estimate['additional_bytes']>free: raise MemoryError(f'Admission refused: {estimate}, free={free}')
         event('memory.admission',**estimate,free_bytes=free,total_bytes=total)
-        return IQSession(model,capacity,device,dtype,parallel_prefill,CPUMamba3State,LAYERS,trace=trace,static_decode=TARGET=='tpu',cache_capacity=alloc,ssd_chunk_fn=parallel_chunk,**policy)
+        return IQSession(model,capacity,device,dtype,parallel_prefill,CPUMamba3State,LAYERS,trace=trace,static_decode=static_attention,cache_capacity=alloc,ssd_chunk_fn=parallel_chunk,**policy)
 
     def memory_admission(model,capacity,dtype,attention_layers):
         # Analytic *estimate*, not a compiler workspace bound. Resident weights already reflected in free bytes.
@@ -35,7 +36,7 @@ if SETTINGS.mode=='inference' and TARGET!='cpu_int8':
         for b in model.blocks:
             if b.i in attention_layers:
                 z=b.mixer.core.config; k=capacity//z.csa_compress_rate; h=capacity//z.hca_compress_rate; q=min(128,capacity)
-                work=max(work,4*(4*q*z.index_n_heads*k+4*q*z.num_attention_heads*(k+h+z.sliding_window)+2*q*min(k,z.index_topk)*z.head_dim+12*capacity*z.hidden_size))
+                work=max(work,4*(4*q*z.index_n_heads*k+4*q*z.num_attention_heads*(k+h+z.sliding_window)+2*q*min(k,z.index_topk)*z.head_dim+(min(capacity,z.sliding_window+q)+h+2*(z.sliding_window+min(k,z.index_topk)+h))*z.head_dim+q*z.num_attention_heads*z.head_dim+12*capacity*z.hidden_size))
             else:
                 c=b.mixer.config; tile=min(capacity,policy["prefill_tile_tokens"]); scan=min(tile,policy["ssd_chunk_tokens"])
                 # Bound projected q/k, rotary, MIMO intermediates, and tile outputs in addition to the old SSD estimate.
@@ -147,7 +148,7 @@ if SETTINGS.mode=='inference' and TARGET!='cpu_int8':
             return out,ms,ms
 
     def qualified_functions():
-        funcs=[store_recurrent_state,dense_mamba_decode,dense_attention_decode,stop_token_ids,verified_trajectory,AttentionCache.advance,residual_mlp,prefill_recurrent,select_token,fixed_ssd_chunk,parallel_chunk,parallel_prefill,recurrent_step,fp32_einsum,CompressorCache.seed,AttentionCache.prefill,stable_topk,CompressorCache.__init__,CompressorCache.append,AttentionCache.__init__,AttentionCache.forward,IQSession.__init__,IQSession.run,AttentionCache.static_decode,AttentionCache.decode,CompressorCache.static_append,memory_admission,reference_logits,original_attention_forward,check_close,qualify_live_prefill,reference_with_block_inputs,qualify_decode_blocks,qualify_decode_block,type(model).forward,type(model.blocks[0]).forward]
+        funcs=[store_recurrent_state,dense_mamba_decode,dense_attention_decode,stop_token_ids,verified_trajectory,AttentionCache.advance,residual_mlp,prefill_recurrent,select_token,native_token_statistics,fixed_ssd_chunk,parallel_chunk,parallel_prefill,recurrent_step,fp32_einsum,fused_attention_values,compile_inference_graph,CompressorCache.seed,AttentionCache.prefill,stable_topk,CompressorCache.__init__,CompressorCache.append,AttentionCache.__init__,AttentionCache.forward,IQSession.__init__,IQSession.run,AttentionCache.static_decode,AttentionCache.decode,CompressorCache.static_append,memory_admission,reference_logits,original_attention_forward,check_close,qualify_live_prefill,reference_with_block_inputs,qualify_decode_blocks,qualify_decode_block,type(model).forward,type(model.blocks[0]).forward]
         funcs.extend(f for b in model.blocks if b.i in LAYERS for f in (type(b.mixer).forward,type(b.mixer).rope,type(b.mixer).overlap,type(b.mixer).overlap_memory))
         funcs.extend(type(b.mixer.core).step for b in model.blocks if b.i not in LAYERS)
         return funcs
@@ -159,7 +160,7 @@ if SETTINGS.mode=='inference' and TARGET!='cpu_int8':
             except RuntimeError: v=None
             return [id(t),v,list(t.shape),str(t.dtype),str(t.device)]
         funcs=qualified_functions()
-        return hashlib.sha256(json.dumps({'manifest':manifest['training_sha256'],'revision':REV,'source':ORIGINAL_ATTENTION_SHA,'functions':[hashlib.sha256(marshal.dumps(inspect.unwrap(f).__code__)).hexdigest() for f in funcs], 'model_id':id(model),'tensors':[tensor_identity(t) for t in list(model.parameters())+list(model.buffers())], 'config':cfg,'attention_config':[dataclasses.asdict(b.mixer.core.config) for b in model.blocks if b.i in LAYERS], 'prompt':PROMPT,'ids':list(ids),'retokenized':tokenizer.encode(PROMPT,add_special_tokens=True),'training_mode':model.training,'tokenizer_id':id(tokenizer),'max_new':MAX_NEW_TOKENS,'context':MAX_CONTEXT,'dtype':str(dtype),'device':str(device),'hardware':acc.identity(),'run_id':RUN_ID,'source_digest':source_digest(),'model_artifacts':MODEL_ARTIFACTS,'environment':hashlib.sha256((WORK/'environment-lock.txt').read_bytes()).hexdigest(),'inference_policy':SETTINGS.inference_policy(TARGET),'stop_ids':sorted(stop_token_ids(tokenizer)),'profile_tpu':PROFILE_TPU,'full_context':FULL_CONTEXT_TEST,'memory_reserve':MEMORY_RESERVE_BYTES,'min_speedup':MIN_WARM_SPEEDUP,'tolerances':[PARITY_ATOL,PARITY_RTOL]},sort_keys=True,default=str).encode()).hexdigest()
+        return hashlib.sha256(json.dumps({'manifest':manifest['training_sha256'],'revision':REV,'source':ORIGINAL_ATTENTION_SHA,'functions':[hashlib.sha256(marshal.dumps(inspect.unwrap(f).__code__)).hexdigest() for f in funcs], 'model_id':id(model),'tensors':[tensor_identity(t) for t in list(model.parameters())+list(model.buffers())], 'config':cfg,'attention_config':[dataclasses.asdict(b.mixer.core.config) for b in model.blocks if b.i in LAYERS], 'prompt':PROMPT,'ids':list(ids),'retokenized':tokenizer.encode(PROMPT,add_special_tokens=True),'training_mode':model.training,'tokenizer_id':id(tokenizer),'max_new':MAX_NEW_TOKENS,'context':MAX_CONTEXT,'dtype':str(dtype),'device':str(device),'hardware':acc.identity(),'run_id':RUN_ID,'source_digest':source_digest(),'model_artifacts':MODEL_ARTIFACTS,'environment':hashlib.sha256((WORK/'environment-lock.txt').read_bytes()).hexdigest(),'inference_policy':SETTINGS.inference_policy(TARGET),'stop_ids':sorted(stop_token_ids(tokenizer)),'profile_accelerator':PROFILE_ACCELERATOR,'full_context':FULL_CONTEXT_TEST,'memory_reserve':MEMORY_RESERVE_BYTES,'min_speedup':MIN_WARM_SPEEDUP,'tolerances':[PARITY_ATOL,PARITY_RTOL]},sort_keys=True,default=str).encode()).hexdigest()
 
     from iq_runtime.persistence import identity,qualification_valid,stable_code_hash
     PORTABLE_KEY=identity({'schema':1,'checkpoint':manifest['training_sha256'],'source':SOURCE_DIGEST,'modules':MODULE_HASHES,'notebook':NOTEBOOK_EXECUTION_HASH,'live_code':stable_code_hash(qualified_functions()),'model':MODEL_ARTIFACTS,'config':cfg,'attention_config':[dataclasses.asdict(b.mixer.core.config) for b in model.blocks if b.i in LAYERS],'hardware':acc.identity(),'environment':hashlib.sha256((WORK/'environment-lock.txt').read_bytes()).hexdigest(),'compiler_key':COMPILER_KEY,'policy':policy,'ids':ids,'stop':sorted(stop_token_ids(tokenizer)),'max_new':MAX_NEW_TOKENS,'context':MAX_CONTEXT,'full_context':FULL_CONTEXT_TEST,'tolerances':[PARITY_ATOL,PARITY_RTOL]})
@@ -249,7 +250,7 @@ if SETTINGS.mode=='inference' and TARGET!='cpu_int8':
                         expected,_=m(x,q,target,retrieval)
                         cache=AttentionCache(m,length,device,dtype); out=[]; before=cache.bytes()
                         for piece in x[:,:-2].split(min(127,z.sliding_window),dim=1): out.append(cache.forward(m,piece))
-                        for piece in x[:,-2:].split(1,dim=1): out.append(cache.decode(m,piece) if TARGET=="tpu" else cache.forward(m,piece))
+                        for piece in x[:,-2:].split(1,dim=1): out.append(cache.decode(m,piece) if TARGET=="tpu" or policy["compile_backend"] is not None else cache.forward(m,piece))
                         check_close(f'attention_{b.i}_{tag}',torch.cat(out,1),expected)
                         assert cache.bytes()==before and cache.pos==length
                         assert cache.csa.count==length//z.csa_compress_rate and cache.hca.count==length//z.hca_compress_rate

@@ -284,7 +284,7 @@ def training_admission(model,opt,acc,context_len,batch):
         z=getattr(b.mixer.core,'config',None)
         if hasattr(z,'index_n_heads'):
             k=context_len//z.csa_compress_rate; h=context_len//z.hca_compress_rate; q=min(context_len,128)
-            layer_work=max(layer_work,4*batch*q*(4*z.index_n_heads*k+4*z.num_attention_heads*(k+h+z.sliding_window)+2*min(k,z.index_topk)*z.head_dim)+4*batch*context_len*z.hidden_size*8)
+            layer_work=max(layer_work,4*batch*q*(4*z.index_n_heads*k+4*z.num_attention_heads*(k+h+z.sliding_window)+2*min(k,z.index_topk)*z.head_dim)+4*batch*(context_len*z.hidden_size*8+(min(context_len,z.sliding_window+q)+h+2*(z.sliding_window+min(k,z.index_topk)+h))*z.head_dim+q*z.num_attention_heads*z.head_dim))
         else:
             z=b.mixer.config; chunks=math.ceil(context_len/8)
             layer_work=max(layer_work,4*batch*(3*chunks*z.nheads*z.headdim*z.d_state+8*z.nheads*8*z.mimo_rank*z.d_state+12*context_len*z.d_model))

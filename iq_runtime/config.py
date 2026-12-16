@@ -25,16 +25,16 @@ class Settings:
     allow_cpu_int8: bool = True # inference only
     prompt: str = 'The capital of France is'
     max_new_tokens: int = 32
-    compile_attention: bool = True
-    compile_mamba_decode: Optional[bool] = None # auto: TPU on, CUDA off; parity required
+    compile_attention: bool = True # TPU full-graph; T4 uses native ATen CUDA
+    compile_mamba_decode: Optional[bool] = None # auto: TPU on; T4 native ATen; parity required
     tpu_deferred_fusion: bool = True
-    tpu_compile_ssd: bool = True
+    compile_ssd: bool = True
     tpu_attention_precision: str = "HIGHEST" # one precision contract for all compiled inference
     tpu_prefill_tile_tokens: int = 8 # match checkpoint trainer projection geometry by default
     tpu_ssd_chunk_tokens: int = 8 # match checkpoint trainer SSD geometry by default
     prefill_tile_tokens: int = 64 # projection tile; SSD inner scan stays 8
     full_context_test: bool = True
-    profile_tpu: bool = True
+    profile_accelerator: bool = True
     compiler_trace: bool = False # opt-in compiler diagnostics, not a runtime requirement
     persist_inference: bool = True # authenticated writes to separate inference namespace
     resume_inference: bool = True
@@ -47,7 +47,7 @@ class Settings:
     train_rows: Optional[int] = 100 # additional source rows, not optimizer updates; None = finish curriculum
     checkpoint_every_updates: int = 5
     batch_override: Optional[int] = None # None preserves checkpoint curriculum policy
-    compile_training_ssd: bool = True
+    compile_training_ssd: bool = True # TPU only; T4 uses native ATen CUDA
     publish_training: bool = False # explicitly enable writes before training
     single_writer_confirmed: bool = False # no other runtime may publish to this bucket
     bucket_budget_gib: int = 12 # logical bytes, no automatic deletion
@@ -57,7 +57,7 @@ class Settings:
     replay_lock: Optional[str] = None
     def __post_init__(self):
         if not isinstance(self.inference_session,str) or not 0<len(self.inference_session)<=128: raise ValueError("invalid inference session name")
-        for name in ("persist_inference","resume_inference","persist_compiler_cache","reuse_qualification","profile_tpu","compiler_trace"):
+        for name in ("persist_inference","resume_inference","persist_compiler_cache","reuse_qualification","profile_accelerator","compiler_trace","compile_attention","compile_ssd"):
             if type(getattr(self,name)) is not bool: raise ValueError(name+" must be bool")
         for name in ("inference_checkpoint_every_tokens","compiler_cache_max_mib","evidence_max_mib"):
             if type(getattr(self,name)) is not int or getattr(self,name)<=0: raise ValueError(name+" must be positive")
@@ -79,11 +79,12 @@ class Settings:
     def public(self): return asdict(self)
     def inference_policy(self,target):
         tpu=target=='tpu'
+        native='tpu' if tpu else None
         return dict(prefill_tile_tokens=self.tpu_prefill_tile_tokens if tpu else self.prefill_tile_tokens,
                     ssd_chunk_tokens=self.tpu_ssd_chunk_tokens if tpu else 8,
-                    mamba_compile_backend=('tpu' if tpu else 'inductor') if target in ('tpu','cuda') and (tpu if self.compile_mamba_decode is None else self.compile_mamba_decode) else None,
-                    compile_backend='tpu' if tpu and self.compile_attention else None,
-                    ssd_compile_backend='tpu' if tpu and self.tpu_compile_ssd else None,
+                    mamba_compile_backend=native if self.compile_mamba_decode is not False else None,
+                    compile_backend=native if self.compile_attention else None,
+                    ssd_compile_backend=native if self.compile_ssd else None,
                     attention_precision=self.tpu_attention_precision if tpu else 'HIGHEST',
                     deferred_fusion=tpu and self.tpu_deferred_fusion)
 

@@ -8,7 +8,7 @@ from torch.utils.checkpoint import checkpoint as recompute
 from transformers import AutoTokenizer
 from huggingface_hub import hf_hub_download
 from .config import LAYERS
-from .cache import fp32_einsum, stable_topk
+from .cache import fp32_einsum, stable_topk, fused_attention_values
 
 def path_sha(p):
     with open(p,'rb') as f: return hashlib.file_digest(f,'sha256').hexdigest()
@@ -43,10 +43,21 @@ def parallel_chunk(q, k, v, old_k, old_v, initial, log_a, beta, gamma, mimo_x):
     """
     # B,N,T,R,S/P; current and previous-token MIMO contributions.
     qn = q.float().permute(0,3,1,2,4)
-    kn = k.float().permute(0,3,1,2,4)
-    pk = torch.cat((old_k[:,None], k[:,:-1].to(old_k.dtype)),1).float().permute(0,3,1,2,4)
-    vv = v.float().permute(0,2,1,3).unsqueeze(3) * mimo_x.float()[None,:,None]
-    pv = torch.cat((old_v[:,None],v[:,:-1]),1).float().permute(0,2,1,3).unsqueeze(3) * mimo_x.float()[None,:,None]
+    # Cache K is normally stored at the projection dtype. In that case both
+    # trapezoidal terms use overlapping windows of one boundary-inclusive K.
+    # Retain the original storage conversion if callers supply different dtypes.
+    same_key_dtype = k.dtype == old_k.dtype
+    if same_key_dtype:
+        key_bank = torch.cat((old_k[:,None],k),1).float().permute(0,3,1,2,4)
+        kn,pk = key_bank[:,:,1:],key_bank[:,:,:-1]
+    else:
+        kn = k.float().permute(0,3,1,2,4)
+        pk = torch.cat((old_k[:,None], k[:,:-1].to(old_k.dtype)),1).float().permute(0,3,1,2,4)
+    weight = mimo_x.float()[None,:,None]
+    vv = v.float().permute(0,2,1,3).unsqueeze(3) * weight
+    # Previous V differs only at the left boundary; reuse the rank projection.
+    boundary_v = old_v.float()[:,:,None,None,:] * weight
+    pv = torch.cat((boundary_v,vv[:,:,:-1]),2)
     b,n,t,r,s = qn.shape
     p = vv.shape[-1]
     increments = log_a.float().transpose(1,2)
@@ -59,15 +70,22 @@ def parallel_chunk(q, k, v, old_k, old_v, initial, log_a, beta, gamma, mimo_x):
     decay = torch.exp(delta.clamp_max(0)).masked_fill(idx[:,None]<idx[None,:],0)
     # Matrix contractions parallel across all query positions, heads and ranks.
     q2 = qn.reshape(b,n,t*r,s)
-    def contribution(keys, values, coeff):
-        dots = torch.matmul(q2,keys.reshape(b,n,t*r,s).transpose(-1,-2)).reshape(b,n,t,r,t,r)
+    def query_key(keys):
+        count = keys.shape[2]
+        return torch.matmul(q2,keys.reshape(b,n,count*r,s).transpose(-1,-2)).reshape(b,n,t,r,count,r)
+    if same_key_dtype:
+        dots = query_key(key_bank)
+        cur_dots,prev_dots = dots[:,:,:,:,1:],dots[:,:,:,:,:-1]
+    else:
+        cur_dots,prev_dots = query_key(kn),query_key(pk)
+    def contribution(keys, values, coeff, dots):
         weighted = dots * (decay * coeff.float().transpose(1,2).unsqueeze(-2))[:,:, :,None,:,None]
         out = torch.matmul(weighted.reshape(b,n,t*r,t*r),values.reshape(b,n,t*r,p)).reshape(b,n,t,r,p)
         last = (decay[:,:,-1,:]*coeff.float().transpose(1,2))[:,:,:,None,None]
         final = torch.matmul((values*last).reshape(b,n,t*r,p).transpose(-1,-2),keys.reshape(b,n,t*r,s))
         return out, final
-    cur, cur_state = contribution(kn,vv,gamma)
-    prev, prev_state = contribution(pk,pv,beta)
+    cur, cur_state = contribution(kn,vv,gamma,cur_dots)
+    prev, prev_state = contribution(pk,pv,beta,prev_dots)
     base = torch.matmul(q2,initial.float().transpose(-1,-2)).reshape(b,n,t,r,p)
     base = base * prefix.exp()[:,:,:,None,None]
     final = initial.float()*prefix[:,:,-1,None,None].exp()+cur_state+prev_state
@@ -91,8 +109,10 @@ def parallel_prefill(mixer, x, state=None, chunk_size=32, *, chunk_fn=None):
     a=-(rawa.float().clamp_min(0)+(1-rawa.float().clamp_max(0)).reciprocal())
     a=a.clamp_max(-1e-4)
     dt=F.softplus(rawdt.float()+c.dt_bias)
-    trap=rawtrap.sigmoid().float()
-    log_a=a*dt; beta=(1-trap)*dt*log_a.exp(); gamma=trap*dt
+    # Match native MIMO prefill: FP32 sigmoid on both signs, before scaling.
+    # Computing the complement after rounding can erase the previous-token term.
+    trap_logits=rawtrap.float()
+    log_a=a*dt; beta=(-trap_logits).sigmoid()*dt*log_a.exp(); gamma=trap_logits.sigmoid()*dt
     # Rotary phase is a prefix sum, not one update per token.
     angles=state.angle[:,None]+(rawangle.float().tanh().unsqueeze(2)*dt.unsqueeze(-1)*math.pi).cumsum(1)
     v=v.reshape(b,t,n,p); z=z.reshape(b,t,n,p)
@@ -206,23 +226,17 @@ def build_model(state,device,dtype,*,target,token,artifact_path):
                 aux=x.new_zeros(b,dtype=torch.float32)
             out=[]
             for start in range(0,t,128):
-                end=min(t,start+128); p=pos[start:end]; qc=q[:,start:end]; n=end-start
+                end=min(t,start+128); p=pos[start:end]; qc=q[:,start:end]
                 scores=index(iq[:,start:end],iw[:,start:end],p[None,:,None]); k=min(z.index_topk,ik.shape[1]); top=scores.topk(k,dim=-1).indices if self.training else stable_topk(scores,k)
                 valid=top<(p[None,:,None]+1)//r; selected=csa[batch[:,None,None],top]
                 lo=max(0,start-z.sliding_window+1); keys=local[:,lo:end]; lp=pos[lo:end]
                 lm=(lp[None,:]<=p[:,None])&(lp[None,:]>p[:,None]-z.sliding_window)
-                sl=fp32_einsum('bqhd,bkd->bqhk',qc,keys)*c.scale
-                sc=fp32_einsum('bqhd,bqkd->bqhk',qc,selected)*c.scale
-                sh=fp32_einsum('bqhd,bkd->bqhk',qc,hca)*c.scale
-                sl=sl.masked_fill(~lm[None,:,None,:],float('-inf')); sc=sc.masked_fill(~valid[:,:,None,:],float('-inf'))
-                sh=sh.masked_fill(hpos[None,None,None,:]>=(p[None,:,None,None]+1)//h,float('-inf'))
-                logits=torch.cat((sl,sc,sh,c.sinks.float()[None,None,:,None].expand(b,n,-1,1)),dim=-1)
-                w=logits.float().softmax(-1).to(keys.dtype); wl,wc,wh,_=w.split((keys.shape[1],selected.shape[2],hca.shape[1],1),-1)
-                out.append((fp32_einsum('bqhk,bkd->bqhd',wl,keys)+fp32_einsum('bqhk,bqkd->bqhd',wc,selected)+fp32_einsum('bqhk,bkd->bqhd',wh,hca)).to(keys.dtype))
+                hm=hpos[None,None,None,:]<(p[None,:,None,None]+1)//h
+                out.append(fused_attention_values(qc,keys,selected,hca,lm[None,:,None,:],valid[:,:,None,:],hm,c.sinks,c.scale))
             y=self.rope(torch.cat(out,1),pos,inverse=True).reshape(b*t,z.num_attention_heads,z.head_dim)
             return c.output(y).reshape(b,t,-1),aux
     class Block(nn.Module):
-        def __init__(self,i):
+        def __init__(self,i,base):
             super().__init__(); self.i=i; p=f'backbone.layers.{i-1}.'
             for k in ('norm.weight','norm2.weight','mlp.fc1.weight','mlp.fc2.weight'):
                 if packed and k.startswith('mlp.'):
@@ -251,8 +265,8 @@ def build_model(state,device,dtype,*,target,token,artifact_path):
             a,g=F.linear(z,self.mlp_fc1_weight).chunk(2,-1)
             return res+F.linear(a*F.silu(g),self.mlp_fc2_weight).float(),aux
     class Model(nn.Module):
-        def __init__(self):
-            super().__init__(); self.blocks=nn.ModuleList([Block(i) for i in range(1,25)])
+        def __init__(self,base):
+            super().__init__(); self.blocks=nn.ModuleList([Block(i,base) for i in range(1,25)])
             self.vocab_size=fcfg['vocab_size']; self.hidden_size=fcfg['d_model']; self.packed_int8=packed
             if packed: self.embedding_int8=qcpu.embedding(base['backbone.embedding.weight'])
             else: self.register_buffer('embedding',base['backbone.embedding.weight'].to(device=device,dtype=dtype),persistent=False)
@@ -270,7 +284,7 @@ def build_model(state,device,dtype,*,target,token,artifact_path):
         def attention(self):
             from .training import cpu
             return {str(i):cpu(self.blocks[i-1].mixer.state_dict()) for i in LAYERS}
-    model=Model(); assert sum(p.numel() for p in model.parameters() if p.requires_grad)==48_973_920,'Trainable parameter count differs from original IQ'
+    model=Model(base); assert sum(p.numel() for p in model.parameters() if p.requires_grad)==48_973_920,'Trainable parameter count differs from original IQ'
     del base
     # Compile tensor contractions, not a giant unrolled sequence/optimizer graph.
     return model,tokenizer,cfg,MODEL_ARTIFACTS

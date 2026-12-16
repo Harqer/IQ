@@ -8,8 +8,8 @@ with stage('build_model'):
     assert len(tokenizer)==model.vocab_size
     assert all(p.device==device for p in model.parameters()) and all(b.device==device for b in model.buffers())
     if SETTINGS.mode=='train':
-        if SETTINGS.compile_training_ssd:
-            runtime_model.parallel_chunk=torch.compile(runtime_model.parallel_chunk,backend='tpu' if TARGET=='tpu' else 'inductor',dynamic=False)
+        if TARGET=='tpu' and SETTINGS.compile_training_ssd:
+            runtime_model.parallel_chunk=torch.compile(runtime_model.parallel_chunk,backend='tpu',dynamic=False)
     else:
         model.eval().requires_grad_(False)
         del state

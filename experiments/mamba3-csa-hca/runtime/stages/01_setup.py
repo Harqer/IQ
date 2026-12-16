@@ -3,8 +3,8 @@ import os, sys, subprocess, time, json, re, traceback, shutil, pathlib, contextl
 from pathlib import Path
 import uuid
 if 'RUN_ID' in globals() and 'torch' in sys.modules:
-    if 'invalidate' in globals(): invalidate('setup_reload_refused')
-    if 'CELL_COMPLETED' in globals(): CELL_COMPLETED.clear()
+    if 'invalidate' in globals(): globals()['invalidate']('setup_reload_refused')
+    if 'CELL_COMPLETED' in globals(): globals()['CELL_COMPLETED'].clear()
     raise RuntimeError('Restart the Colab runtime before beginning a new qualification run.')
 BASE=Path('/content/iq-qualification'); BASE.mkdir(parents=True,exist_ok=True)
 RUN_ID=datetime.datetime.now(datetime.timezone.utc).strftime('%Y%m%dT%H%M%SZ')+'-'+uuid.uuid4().hex[:12]
@@ -16,7 +16,6 @@ RUN_SETTINGS=SETTINGS
 DURABLE=None
 COMPILER_KEY=None
 COMPILER_ROOT=None
-COMPILER_RESTORE=None
 HARDWARE=hardware_signals()
 TARGET="unselected"
 def require_settings():
@@ -27,7 +26,7 @@ def require_settings():
         raise RuntimeError("Configuration changed after setup; restart the runtime and Run all.")
 COMPILE_ATTENTION=SETTINGS.compile_attention
 FULL_CONTEXT_TEST=SETTINGS.full_context_test
-PROFILE_TPU=SETTINGS.profile_tpu
+PROFILE_ACCELERATOR=SETTINGS.profile_accelerator
 MIN_WARM_SPEEDUP=1.0
 REPLAY_LOCK=SETTINGS.replay_lock
 TRACE=WORK/'trace.jsonl'; TRACE.write_text('')
@@ -37,7 +36,6 @@ for old_name in ('result.json','parity.json','layer-trace.jsonl','fault.log','se
 FAULT=WORK/'fault.log'; fault_file=open(FAULT,'a'); faulthandler.enable(file=fault_file,all_threads=True)
 os.environ['HF_HOME']=str(ARTIFACTS/'hf-cache')
 os.environ.setdefault('TORCH_TPU_TIER3_COMPILATION_CACHE_ROOT',str(ARTIFACTS/'tpu-compile'))
-os.environ.setdefault('TORCHINDUCTOR_CACHE_DIR',str(ARTIFACTS/'cuda-compile'))
 if 'torch' in sys.modules and (SETTINGS.backend=='tpu' or (SETTINGS.backend=='auto' and HARDWARE[0])):
     raise RuntimeError('Start IQ in a fresh Python process so TorchTPU tracing and precision are configured before import.')
 if SETTINGS.compiler_trace:
@@ -148,6 +146,7 @@ with stage('dependencies'):
             if not shutil.which('nvidia-smi'): raise RuntimeError('Choose a GPU runtime.')
             cmd(['nvidia-smi'])
             if Version((installed('torch') or '0').split('+')[0])<Version('2.10'): raise RuntimeError('Need Colab CUDA PyTorch >=2.10')
+            if SETTINGS.mode=='inference' and not shutil.which('ninja'): cmd([sys.executable,'-m','pip','install','ninja'])
         if target=='tpu':
             for name,version in TPU_PINS.items():
                 if (installed(name) or '').split('+')[0]!=version: raise RuntimeError('TPU dependency pin changed: '+name)
@@ -179,6 +178,20 @@ with stage('dependencies'):
             if not line.strip() or line.startswith('#'): continue
             req=Requirement(line); actual=installed(req.name)
             if req.url or not actual or not req.specifier.contains(actual,prereleases=True): raise RuntimeError('Replay lock mismatch: '+req.name)
+    # Check the actual runtime imports in a fresh process, before authentication
+    # or any checkpoint/model download. Do not allocate an accelerator here.
+    import_probe = """
+from iq_runtime import backend, cache, checkpoint, config, model, persistence
+from iq_runtime import profiling, qualification, quantized_cpu, training, cuda_reduction
+from iq_model.state.mamba3_cpu import CPUConfig, Mamba3CPU, CPUMamba3State
+from iq_model.attention.compressed import CompressedContextConfig, CompressedSparseContextAttention
+print('IQ production imports OK', flush=True)
+"""
+    if SETTINGS.mode == 'train':
+        import_probe += "\nimport datasets\n"
+    env = os.environ.copy()
+    env['PYTHONPATH'] = str(SOURCE_REPO) + os.pathsep + env.get('PYTHONPATH', '')
+    cmd([sys.executable, '-B', '-c', import_probe], cwd=SOURCE_REPO, env=env)
     cmd(['hf','auth','login','--help'])
     status('dependencies_ready',replay_lock_checked=bool(REPLAY_LOCK))
     event('versions',**{k:importlib.metadata.version(k) for k in ('torch','transformers','huggingface_hub','hf-xet','safetensors','numpy')})

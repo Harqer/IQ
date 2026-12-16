@@ -1,4 +1,10 @@
 begin_cell("cache")
-from iq_runtime.cache import *
+from iq_runtime.backend import eager_scope
+from iq_runtime.cache import (
+    AttentionCache, CompressorCache, IQSession, cache_budget, dense_attention_decode,
+    dense_mamba_decode, fixed_ssd_chunk, fp32_einsum, fused_attention_values, prefill_recurrent,
+    recurrent_step, residual_mlp, select_token, native_token_statistics, stable_topk,
+    stop_token_ids, store_recurrent_state, verified_trajectory,
+)
 
 finish_cell('cache')

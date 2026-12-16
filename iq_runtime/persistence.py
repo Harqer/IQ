@@ -233,7 +233,7 @@ def evidence_archive(work,path,*,include_profiles=False,max_bytes=512*1024**2):
     def index():
         return canonical({'schema':1,'essential_files':len(essential),'groups':groups})
     # Plan all groups before opening a new archive; leave room for its index.
-    for folder in ('xprof','compiler-trace'):
+    for folder in ('xprof','cuda-profile','compiler-trace'):
         entries=inventory((work/folder).rglob('*')) if include_profiles else []
         size=sum(st.st_size for _,st in entries)
         groups[folder]={'files':len(entries),'bytes':size,'status':'not_requested' if not include_profiles else 'empty' if not entries else 'omitted_budget'}

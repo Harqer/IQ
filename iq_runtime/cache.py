@@ -5,13 +5,61 @@ No model weights, new learned parameters, or hosted inference dependencies.
 import torch
 import functools, math
 from torch.nn import functional as F
-from .backend import precision_scope, eager_scope
+from .backend import precision_scope, eager_scope, compile_inference_graph
 
 
 def fp32_einsum(equation, *operands):
     """Autocast must be disabled, not just float() on operands."""
     with torch.autocast(device_type=operands[0].device.type, enabled=False):
         return torch.einsum(equation, *(x.float() for x in operands))
+
+
+def fused_attention_values(q,keys,selected,hca,local_mask,csa_mask,hca_mask,sinks,scale):
+    """One canonical FP32 attention contraction graph for prefill and decode.
+
+    Reuse the same upcast Q and shared K=V operands across scores and value
+    contractions. Preserve sink normalization, rounding and masks. Single-token
+    decode combines value accumulation into a native batched GEMM; its FP32
+    summation order may differ from the three-pool reference.
+    Native compilers can tile/fuse this graph; no hardware placement is assumed.
+    """
+    with torch.autocast(device_type=q.device.type,enabled=False):
+        if q.shape[1]==1 and keys.dtype==selected.dtype==hca.dtype:
+            # Every query head shares the same three key/value pools at a single
+            # token. Pack once instead of issuing three separate score and
+            # three separate weighted-value contractions. No per-query copies.
+            b,_,heads,_=q.shape
+            bank=torch.cat((keys,selected[:,0],hca),dim=1).float()
+            lengths=(keys.shape[1],selected.shape[2],hca.shape[1])
+            # Native CUDA softmax uses hierarchical reductions (warp/block);
+            # TPU lowers the same op through XLA. Keep the checkpoint's rounded
+            # probabilities and include its sink in the single normalization.
+            masks=[]
+            for mask,length in zip((local_mask,csa_mask,hca_mask),lengths):
+                if mask is None:
+                    mask=torch.ones((length,),device=q.device,dtype=torch.bool)
+                masks.append(torch.broadcast_to(mask,(b,1,heads,length)))
+            scores=(torch.bmm(q[:,0].float(),bank.transpose(1,2))*scale)[:,None]
+            scores=scores.masked_fill(~torch.cat(masks,-1),-torch.inf)
+            sink=sinks.float()[None,None,:,None].expand(b,1,-1,1)
+            weights=torch.cat((scores,sink),-1).softmax(-1).to(keys.dtype)
+            # Sink contributes to normalization but has no value vector.
+            return torch.bmm(weights[:,0,:,:-1].float(),bank)[:,None].to(keys.dtype)
+        # Multiple queries select different CSA entries. Do not replicate the
+        # shared local/HCA bank across query positions merely to fuse GEMMs.
+        q32,local32,csa32,hca32=q.float(),keys.float(),selected.float(),hca.float()
+        sl=torch.einsum('bqhd,bkd->bqhk',q32,local32)*scale
+        if local_mask is not None:
+            sl=sl.masked_fill(~local_mask,-torch.inf)
+        sc=(torch.einsum('bqhd,bqkd->bqhk',q32,csa32)*scale).masked_fill(~csa_mask,-torch.inf)
+        sh=(torch.einsum('bqhd,bkd->bqhk',q32,hca32)*scale).masked_fill(~hca_mask,-torch.inf)
+        sink=sinks.float()[None,None,:,None].expand(q.shape[0],q.shape[1],-1,1)
+        logits=torch.cat((sl,sc,sh,sink),-1)
+        wl,wc,wh,_=logits.softmax(-1).to(keys.dtype).split((keys.shape[1],selected.shape[2],hca.shape[1],1),-1)
+        y=(torch.einsum('bqhk,bkd->bqhd',wl.float(),local32)
+           +torch.einsum('bqhk,bqkd->bqhd',wc.float(),csa32)
+           +torch.einsum('bqhk,bkd->bqhd',wh.float(),hca32))
+        return y.to(keys.dtype)
 
 
 def stable_topk(scores, k):
@@ -99,17 +147,27 @@ def prefill_recurrent(mixer,x,state,prefill,tile_tokens,chunk_tokens=8):
     return outputs[0] if len(outputs)==1 else torch.cat(outputs,1)
 
 
+def native_token_statistics(logits):
+    """Native TPU/CPU reductions; avoid materializing a full log-softmax output."""
+    maximum,token=logits.max(dim=0)
+    logprob=-(logits-maximum).exp().sum().log()
+    return torch.stack((token.float(),torch.isfinite(logits).all().float(),logprob))
+
+
 def select_token(logits):
-    """Native log-softmax and greedy ID with one host transfer.
-    Token ID is exactly representable in the supported range.
-    """
-    # float64 is not portable on TPU. IQ's vocab fits exactly in float32.
-    if logits.ndim!=1 or not 0<logits.numel()<=2**24: raise ValueError('invalid logits shape or token transport range')
-    token=logits.argmax()
-    lp=logits.log_softmax(-1).gather(0,token.reshape(1)).squeeze(0)
-    chosen,finite,logprob=torch.stack((token.float(),torch.isfinite(logits).all().float(),lp)).cpu().tolist()
+    """Deterministic greedy token and normalized logprob with one host transfer."""
+    # IQ's vocab fits exactly in float32; both paths reject non-finite inputs.
+    if logits.ndim!=1 or logits.dtype!=torch.float32 or not 0<logits.numel()<=2**24:
+        raise ValueError('invalid FP32 logits shape or token transport range')
+    if logits.device.type=='cuda':
+        from .cuda_reduction import reduce_token
+        statistics=reduce_token(logits)
+    else:
+        statistics=native_token_statistics(logits)
+    chosen,finite,logprob=statistics.cpu().tolist()
     if not finite or not math.isfinite(logprob): raise FloatingPointError('Nonfinite generation logits')
     return int(chosen),logprob
+
 
 class CompressorCache:
     def __init__(self, rate, dim, capacity, device, dtype, overlap):
@@ -260,16 +318,9 @@ class AttentionCache:
             # When every summary fits, ranking cannot change membership. Avoid index scoring entirely.
             selected=self.csa.values()[:,None].expand(b,t,-1,-1)
             valid=(torch.arange(self.csa.count,device=x.device)[None,None,:]<(p[None,:,None]+1)//z.csa_compress_rate)
-        sl=fp32_einsum('bqhd,bkd->bqhk',q,keys)*c.scale
-        if not decode:
-            lm=(keypos[None,:]<=p[:,None])&(keypos[None,:]>p[:,None]-self.window)
-            sl=sl.masked_fill(~lm[None,:,None,:],-torch.inf)
-        sc=(fp32_einsum('bqhd,bqkd->bqhk',q,selected)*c.scale).masked_fill(~valid[:,:,None,:],-torch.inf)
+        lm=None if decode else ((keypos[None,:]<=p[:,None])&(keypos[None,:]>p[:,None]-self.window))[None,:,None,:]
         hm=torch.arange(self.hca.count,device=x.device)[None,:]<(p[:,None]+1)//z.hca_compress_rate
-        sh=(fp32_einsum('bqhd,bkd->bqhk',q,hca)*c.scale).masked_fill(~hm[None,:,None,:],-torch.inf)
-        logits=torch.cat((sl,sc,sh,c.sinks.float()[None,None,:,None].expand(b,t,-1,1)),-1)
-        wl,wc,wh,_=logits.float().softmax(-1).to(keys.dtype).split((keys.shape[1],selected.shape[2],hca.shape[1],1),-1)
-        y=(fp32_einsum('bqhk,bkd->bqhd',wl,keys)+fp32_einsum('bqhk,bqkd->bqhd',wc,selected)+fp32_einsum('bqhk,bkd->bqhd',wh,hca)).to(keys.dtype)
+        y=fused_attention_values(q,keys,selected,hca,lm,valid[:,:,None,:],hm[None,:,None,:],c.sinks,c.scale)
         y=c.output(m.rope(y,p,inverse=True).reshape(b*t,z.num_attention_heads,z.head_dim)).reshape(b,t,-1)
         if not decode: self.local.index_copy_(1,p%self.window,local)
         self.pos+=t
@@ -303,12 +354,7 @@ class AttentionCache:
             selected=self.csa.pool[:,None]; valid=allowed[None,None]
         lm=torch.arange(self.window,device=x.device)<(p+1).clamp(max=self.window)
         hm=torch.arange(hca.shape[1],device=x.device)<(p+1)//z.hca_compress_rate
-        sl=(fp32_einsum('bqhd,bkd->bqhk',q,keys)*c.scale).masked_fill(~lm,-torch.inf)
-        sc=(fp32_einsum('bqhd,bqkd->bqhk',q,selected)*c.scale).masked_fill(~valid[:,:,None,:],-torch.inf)
-        sh=(fp32_einsum('bqhd,bkd->bqhk',q,hca)*c.scale).masked_fill(~hm,-torch.inf)
-        logits=torch.cat((sl,sc,sh,c.sinks.float()[None,None,:,None]),-1)
-        wl,wc,wh,_=logits.softmax(-1).to(keys.dtype).split((keys.shape[1],selected.shape[2],hca.shape[1],1),-1)
-        y=(fp32_einsum('bqhk,bkd->bqhd',wl,keys)+fp32_einsum('bqhk,bqkd->bqhd',wc,selected)+fp32_einsum('bqhk,bkd->bqhd',wh,hca)).to(keys.dtype)
+        y=fused_attention_values(q,keys,selected,hca,lm,valid[:,:,None,:],hm,c.sinks,c.scale)
         return c.output(m.rope(y,p,inverse=True).reshape(1,z.num_attention_heads,z.head_dim)).reshape(1,1,-1)
 
     def decode(self,m,x,compiled=None):
@@ -368,7 +414,7 @@ class IQSession:
         self.compiled_ssd_chunk=None
         if ssd_compile_backend is not None:
             if ssd_chunk_fn is None: raise ValueError('compiled SSD requires the canonical chunk function')
-            compiled_chunk=torch.compile(ssd_chunk_fn,backend=ssd_compile_backend,fullgraph=True,dynamic=False)
+            compiled_chunk=compile_inference_graph(ssd_chunk_fn,ssd_compile_backend)
             self.compiled_ssd_chunk=functools.partial(fixed_ssd_chunk,compiled_chunk,ssd_chunk_tokens)
             self.parallel_prefill=functools.partial(parallel_prefill,chunk_fn=self.compiled_ssd_chunk)
         self.trace=trace; self.pos=0; self.valid=True; self.states={}; self.static_decode=static_decode
@@ -379,10 +425,10 @@ class IQSession:
         if type(ssd_chunk_tokens) is not int or ssd_chunk_tokens not in (8,16,32) or ssd_chunk_tokens>prefill_tile_tokens: raise ValueError("invalid SSD scan chunk")
         self.ssd_chunk_tokens=8 if packed else ssd_chunk_tokens
         self.mamba_steps={}
-        self.attention_decode=torch.compile(dense_attention_decode,backend=compile_backend,fullgraph=True,dynamic=False) if static_decode and compile_backend is not None else None
+        self.attention_decode=compile_inference_graph(dense_attention_decode,compile_backend) if static_decode and compile_backend is not None else None
         self.mamba_decode=dense_mamba_decode
         if mamba_compile_backend is not None and not packed:
-            self.mamba_decode=torch.compile(dense_mamba_decode,backend=mamba_compile_backend,fullgraph=True,dynamic=False)
+            self.mamba_decode=compile_inference_graph(dense_mamba_decode,mamba_compile_backend)
         alloc_capacity=capacity if cache_capacity is None else cache_capacity
         if alloc_capacity<capacity: raise ValueError("allocation smaller than session")
         if capacity<=0: raise ValueError('capacity must be positive')
@@ -482,7 +528,7 @@ class IQSession:
                     if self.trace:
                         if check_finite and not torch.isfinite(x).all().item(): raise FloatingPointError(f'nonfinite block {b.i}')
                         self.trace('layer.ok',layer=b.i,pos=self.pos,tokens=len(ids))
-                hidden=F.rms_norm(x.to(self.dtype),(width,),self.model.final_norm,eps=1e-5)[:,-1] if not packed else F.rms_norm(x[:,-1].to(self.dtype),(width,),self.model.final_norm,eps=1e-5)
+                hidden=F.rms_norm(x[:,-1].to(self.dtype),(width,),self.model.final_norm,eps=1e-5)
                 logits=(self.model.head_int8(hidden) if packed else F.linear(hidden,self.model.head)).float().squeeze(0)
             if check_finite and not torch.isfinite(logits).all().item(): raise FloatingPointError('nonfinite logits')
             self.pos+=len(ids)

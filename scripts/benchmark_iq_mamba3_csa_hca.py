@@ -319,7 +319,7 @@ def main():
                   f"time={row['seconds']}s error={row['error']}", flush=True)
             if row["error"] and args.predict_url:
                 raise RuntimeError(f"Remote inference failed for {case.case_id}/{mode}; "
-                                   f"preserved journal for --resume: {row[\'error\']}")
+                                   f"preserved journal for --resume: {row['error']}")
             completed.add((case.case_id, mode))
 
     # A resumed case may have an earlier failed attempt; use the final attempt.

@@ -45,31 +45,39 @@ def eager_scope(device, enabled=True):
         return torch.tpu.set_eager_mode(mode)
     return contextlib.nullcontext()
 
-def precision_probe(device, backend="tpu"):
-    """Verify actual eager and compiled MXU precision and BF16 rounding.
+def compile_inference_graph(fn, backend):
+    """Compile native TPU graphs; no mandatory Triton codegen on SM75."""
+    import torch
+    return torch.compile(fn,backend=backend,fullgraph=True,dynamic=False)
+
+
+def precision_probe(device, backend="tpu", compute_dtype=None):
+    """Verify actual eager and compiled FP32 precision and native low-precision rounding.
 
     Binary fractions give exact CPU expectations; diagonal matrices exercise
     MXU contraction without cancellation. No model weights or random inputs.
     Run before model compilation with the immutable precision configuration.
     """
     import torch
+    dtype=compute_dtype if compute_dtype is not None else torch.bfloat16
     eye=torch.eye(128,dtype=torch.float32,device="cpu")
     a=eye*(1+2**-12); b=eye*(1+2**-10)
     expected_fp32=(a.double()@b.double()).float()
-    c=(eye*(1+2**-6)).bfloat16(); d=(eye*(1+2**-7)).bfloat16()
-    expected_round=(c.float()@d.float()).bfloat16().float()
+    c=(eye*(1+2**-6)).to(dtype); d=(eye*(1+2**-7)).to(dtype)
+    expected_round=(c.float()@d.float()).to(dtype).float()
     def compute(a,b,c,d,scale):
         return a@b, (c@d)*scale
-    compiled=torch.compile(compute,backend=backend,fullgraph=True,dynamic=False)
+    paths=[("eager",compute)]
+    if backend is not None: paths.append(("compiled",compile_inference_graph(compute,backend)))
     inputs=tuple(x.to(device) for x in (a,b,c,d,torch.ones(1,dtype=torch.float32)))
     with torch.inference_mode(), precision_scope(device), torch.autocast(device_type=device.type,enabled=False):
-        for label,fn in (("eager",compute),("compiled",compiled)):
+        for label,fn in paths:
             high,rounded=fn(*inputs)
             if high.dtype!=torch.float32 or rounded.dtype!=torch.float32:
                 raise RuntimeError(label+" precision probe returned unexpected dtype")
-            torch.testing.assert_close(high.cpu(),expected_fp32,atol=1e-7,rtol=0,msg=label+" FP32 MXU precision contract failed")
-            torch.testing.assert_close(rounded.cpu(),expected_round,atol=0,rtol=0,msg=label+" BF16 intermediate rounding contract failed")
-    return {"mxu_fp32":"HIGHEST","bf16_intermediate_rounding":"preserved","eager_and_compiled":True}
+            torch.testing.assert_close(high.cpu(),expected_fp32,atol=1e-7,rtol=0,msg=label+" FP32 contraction precision contract failed")
+            torch.testing.assert_close(rounded.cpu(),expected_round,atol=0,rtol=0,msg=label+" "+str(dtype)+" intermediate rounding contract failed")
+    return {"fp32":"HIGHEST","intermediate_dtype":str(dtype),"intermediate_rounding":"preserved","eager_verified":True,"eager_and_compiled":backend is not None}
 
 
 def initialize(target):
@@ -91,13 +99,17 @@ def initialize(target):
             elif target=='cuda':
                 if not torch.cuda.is_available(): raise RuntimeError('CUDA unavailable')
                 if torch.cuda.device_count()!=1: raise RuntimeError('Only a single accelerator is qualified by design')
-                self.device=torch.device('cuda:0'); self.dtype=torch.bfloat16 if torch.cuda.is_bf16_supported(including_emulation=False) else torch.float16
+                self.device=torch.device('cuda:0'); self.dtype=torch.float16
                 self.name=torch.cuda.get_device_name(self.device); self.mem=torch.cuda
                 if 'T4' not in self.name or torch.cuda.get_device_capability(self.device)!=(7,5): raise RuntimeError('This CUDA profile targets the T4 only')
             else:
                 self.device=torch.device('cpu'); self.dtype=torch.float32; self.name='CPU INT8 inference'; self.mem=None
             torch.set_float32_matmul_precision('highest')
-            if target=='cuda': torch.backends.cuda.matmul.allow_tf32=False
+            if target=='cuda':
+                # Turing uses native FP16 Tensor Cores. Keep FP32 accumulation;
+                # do not authorize optional reduced-precision partial sums.
+                torch.backends.cuda.matmul.allow_tf32=False
+                torch.backends.cuda.matmul.allow_fp16_reduced_precision_reduction=False
         def sync(self):
             if self.mem:self.mem.synchronize()
         def info(self):
@@ -118,6 +130,6 @@ def initialize(target):
         def identity(self):
             v={'device':str(self.device),'name':self.name,'torch':str(torch.__version__),'precision':torch.get_float32_matmul_precision(),'dtype':str(self.dtype)}
             if target=='tpu':v.update({k:im.version(k) for k in ('torch_tpu','libtpu')},mxu_reference_precision='HIGHEST',allow_excess_precision=torch.tpu.allow_excess_precision)
-            elif target=='cuda':v.update(cuda=torch.version.cuda,capability=torch.cuda.get_device_capability(self.device),tf32=torch.backends.cuda.matmul.allow_tf32)
+            elif target=='cuda':v.update(cuda=torch.version.cuda,capability=torch.cuda.get_device_capability(self.device),tf32=torch.backends.cuda.matmul.allow_tf32,fp16_reduced_precision_reduction=torch.backends.cuda.matmul.allow_fp16_reduced_precision_reduction,blas_backend=str(torch.backends.cuda.preferred_blas_library()))
             return v
     return Accelerator()

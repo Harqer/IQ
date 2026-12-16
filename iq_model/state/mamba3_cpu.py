@@ -462,7 +462,7 @@ class _Mamba3MIMOCore(nn.Module):
         a_mat = -_heavy_tail_activation(dd_a.to(torch.float32))
         a_mat = torch.clamp(a_mat, max=-_A_FLOOR)
         dt = F.softplus(dd_dt.to(torch.float32) + self.dt_bias)
-        trap = torch.sigmoid(trap_raw)
+        trap_logits = trap_raw.to(torch.float32)
 
         b4 = b.reshape(batch, rank, 1, d_state)
         c4 = c.reshape(batch, rank, 1, d_state)
@@ -486,8 +486,9 @@ class _Mamba3MIMOCore(nn.Module):
         nxt_k = k_rot.to(state.k.dtype)
 
         alpha = torch.exp(a_mat * dt)
-        beta = (1.0 - trap.to(torch.float32)) * dt * alpha
-        gamma = trap.to(torch.float32) * dt
+        # Same FP32 coefficients as parallel MIMO prefill; avoid cancellation.
+        beta = torch.sigmoid(-trap_logits) * dt * alpha
+        gamma = torch.sigmoid(trap_logits) * dt
 
         # The transferred checkpoint can store MIMO factors in BF16. Contract
         # them in FP32 with the FP32 recurrent state; restore BF16 only before
