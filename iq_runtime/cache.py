@@ -98,14 +98,28 @@ def store_recurrent_state(dst, src):
         a.copy_(b)
 
 
-def dense_mamba_decode(block, residual, state, step, dtype):
-    """One fixed-shape Mamba+MLP block; compiler sees tensor work, not session I/O."""
-    width=residual.shape[-1]
-    x=F.rms_norm(residual.to(dtype),(width,),block.norm_weight,eps=1e-5)
+def dense_mamba_decode_features(block,residual,state,step,dtype):
+    """Single-token recurrence with a real FP32 output before the projection."""
+    x=F.rms_norm(residual.to(dtype),(residual.shape[-1],),block.norm_weight,eps=1e-5)
     with torch.autocast(device_type=x.device.type,enabled=False):
-        y,nxt=step(block.mixer.core,x[:,0],state)
+        features,nxt=step(block.mixer.core,x[:,0],state)
     store_recurrent_state(state,nxt)
-    return residual_mlp(block,residual+y[:,None].float(),dtype)
+    return features[:,None]
+
+
+def dense_mamba_decode_output(block,residual,features,dtype):
+    # Preserve projection, FP32 residual and MLP fusion in the second graph.
+    return residual_mlp(block,dense_mamba_prefill_projection(block,residual,features,dtype),dtype)
+
+
+def dense_mamba_decode(block,residual,state,step,dtype,*,feature_graph=dense_mamba_decode_features,output_graph=dense_mamba_decode_output):
+    from iq_model.state.mamba3_cpu import materialize_mimo_rank
+    features=feature_graph(block,residual,state,step,dtype)
+    if features.dtype!=torch.float32:
+        raise RuntimeError('Mamba rank contraction must return FP32')
+    if feature_graph is dense_mamba_decode_features:
+        materialize_mimo_rank(features)
+    return output_graph(block,residual,features,dtype)
 
 
 def dense_mamba_prefill_features(block,residual,state,prefill,chunk_tokens,dtype):
@@ -129,6 +143,9 @@ def prefill_mamba_block(block,residual,state,prefill,tile_fn,project_fn,mlp_fn,t
         features,state=tile_fn(block,piece,state,prefill,chunk_tokens,dtype)
         if features.dtype!=torch.float32:
             raise RuntimeError('Mamba rank contraction must return FP32')
+        if tile_fn is dense_mamba_prefill_features:
+            from iq_model.state.mamba3_cpu import materialize_mimo_rank
+            materialize_mimo_rank(features)
         outputs.append(project_fn(block,piece,features,dtype))
     store_recurrent_state(dst,state)
     return mlp_fn(block,outputs[0] if len(outputs)==1 else torch.cat(outputs,1),dtype)
@@ -467,7 +484,9 @@ class IQSession:
         self.attention_decode=compile_inference_graph(dense_attention_decode,compile_backend) if static_decode and compile_backend is not None else None
         self.mamba_decode=dense_mamba_decode
         if mamba_compile_backend is not None and not packed:
-            self.mamba_decode=compile_inference_graph(dense_mamba_decode,mamba_compile_backend)
+            self.mamba_decode=functools.partial(dense_mamba_decode,
+                feature_graph=compile_inference_graph(dense_mamba_decode_features,mamba_compile_backend),
+                output_graph=compile_inference_graph(dense_mamba_decode_output,mamba_compile_backend))
         alloc_capacity=capacity if cache_capacity is None else cache_capacity
         if alloc_capacity<capacity: raise ValueError("allocation smaller than session")
         if capacity<=0: raise ValueError('capacity must be positive')
@@ -483,7 +502,7 @@ class IQSession:
             else:
                 self.states[b.i]=state_type.create(1,b.mixer.config,device=device,kv_dtype=dtype)
                 if not packed:
-                    step=type(b.mixer.core).step
+                    step=type(b.mixer.core).step_features
                     self.mamba_steps[b.i]=step
 
         if self.bytes()!=expected: raise RuntimeError("cache allocation accounting mismatch")

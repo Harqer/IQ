@@ -8,9 +8,9 @@ from torch import nn
 from torch.nn import functional as F
 from iq_durable_fixture import ctx
 import test_iq_durable_decay
-from iq_model.state.mamba3_cpu import CPUConfig, CPUMamba3State, Mamba3CPU
+from iq_model.state.mamba3_cpu import CPUConfig, CPUMamba3State, Mamba3CPU, materialize_mimo_rank
 from iq_runtime.cache import (IQSession, compile_inference_graph, dense_mamba_prefill_features, dense_mamba_prefill_projection,
-                              fixed_ssd_chunk, prefill_mamba_block, residual_mlp)
+                              fixed_ssd_chunk, prefill_mamba_block, residual_mlp, dense_mamba_decode_features, dense_mamba_decode_output)
 from iq_runtime.model import parallel_chunk, parallel_prefill, parallel_prefill_features, mimo_rank_contract
 from iq_runtime.qualification import compare_ssd_paths, verify_mamba_prefill_graph
 
@@ -131,6 +131,38 @@ class PrefillCompilationTests(unittest.TestCase):
         torch.testing.assert_close(actual,expected.bfloat16().float(),atol=0,rtol=0)
         self.assertFalse(torch.equal(actual,wrong.bfloat16().float()))
         torch.compiler.reset()
+
+    @torch.inference_mode()
+    def test_compiled_decode_rank_boundary_and_state(self):
+        torch.compiler.reset()
+        dtype=torch.bfloat16
+        model=self.fixture(dtype)
+        def new(backend):
+            return IQSession(model,40,torch.device('cpu'),dtype,parallel_prefill,CPUMamba3State,[],
+                             mamba_compile_backend=backend,ssd_chunk_fn=parallel_chunk,prefill_tile_tokens=8)
+        with patch('iq_runtime.cache.compile_inference_graph',wraps=compile_inference_graph) as compile:
+            compiled=new('aot_eager')
+        self.assertEqual([c.args[0] for c in compile.call_args_list],
+                         [dense_mamba_decode_features,dense_mamba_decode_output])
+        eager=new(None)
+        try:
+            for seq in ([1,2,3,4,5,6],[7],[8],[9]):
+                a,b=compiled.run(seq),eager.run(seq)
+                torch.testing.assert_close(a,b,atol=0,rtol=0)
+                for i in compiled.states:
+                    for k in ('angle','ssm','k','v'):
+                        torch.testing.assert_close(getattr(compiled.states[i],k),getattr(eager.states[i],k),atol=0,rtol=0)
+        finally:
+            compiled.close();eager.close();torch.compiler.reset()
+
+    @torch.inference_mode()
+    def test_eager_tpu_rank_boundary_uses_device_synchronization(self):
+        tpu=types.SimpleNamespace(device=types.SimpleNamespace(type='tpu'))
+        with patch('torch.accelerator.synchronize') as sync:
+            materialize_mimo_rank(tpu)
+            sync.assert_called_once_with()
+            materialize_mimo_rank(torch.zeros(1))
+            sync.assert_called_once_with()
 
     def test_startup_probe_runs_the_actual_graph_before_checkpoint_recovery(self):
         from iq_runtime.config import Settings

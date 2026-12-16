@@ -69,6 +69,31 @@ def compare_ssd_paths(label, actual, args, eager_chunk, tile_size, check):
 
 
 @torch.inference_mode()
+def verify_mamba_rank_precision(device,backend,deferred):
+    """Reproduce the captured rank-product regression before checkpoint recovery."""
+    from .backend import compile_inference_graph
+    from .model import mimo_rank_contract
+    from iq_model.state.mamba3_cpu import materialize_mimo_rank
+    # Identical rank geometry to the six-token Block 23 capture.
+    gated=torch.tensor([-18.516828536987305,-13.424567222595215,
+                        -20.030237197875977,-8.875711441040039],dtype=torch.float32,device="cpu").reshape(1,1,4,1,1).expand(1,6,4,64,64).contiguous()
+    weight=torch.tensor([.0859375,.1103515625,.01397705078125,.201171875],dtype=torch.float32,device="cpu").reshape(4,1,1).expand(4,64,64).contiguous()
+    expected=(gated.double()*weight.double()).sum(2).float().bfloat16()
+    with eager_scope(device,deferred),precision_scope(device),torch.autocast(device_type=device.type,enabled=False):
+        g,w=gated.to(device),weight.to(device)
+        compiled=compile_inference_graph(mimo_rank_contract,backend)
+        for label,fn in [('compiled',compiled),('eager',mimo_rank_contract)]:
+            features=fn(g,w)
+            if features.dtype!=torch.float32:
+                raise RuntimeError(label+' rank precision contract returned non-FP32')
+            if label=='eager':
+                materialize_mimo_rank(features)
+            torch.testing.assert_close(features.bfloat16().cpu(),expected,atol=0,rtol=0,
+                                       msg=label+' premature BF16 rank-product rounding')
+    return True
+
+
+@torch.inference_mode()
 def verify_mamba_prefill_graph(device,dtype,policy,atol,rtol):
     """Exercise the real compiled prefill entry points before checkpoint download."""
     from types import SimpleNamespace
@@ -76,6 +101,7 @@ def verify_mamba_prefill_graph(device,dtype,policy,atol,rtol):
     from .cache import IQSession
     from .model import parallel_chunk,parallel_prefill
     from iq_model.state.mamba3_cpu import CPUConfig,CPUMamba3State,Mamba3CPU
+    verify_mamba_rank_precision(device,policy['mamba_prefill_compile_backend'],policy['deferred_fusion'])
     cfg=CPUConfig(32,1,d_state=16,headdim=16)
     tile=policy['prefill_tile_tokens']; chunk=policy['ssd_chunk_tokens']
     length=tile+max(1,tile-2)

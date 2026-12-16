@@ -151,7 +151,9 @@ def project_mamba_features(mixer, features, dtype):
     return mixer.core.out_proj(features.to(dtype))
 
 def parallel_prefill(mixer, x, state=None, chunk_size=32, *, chunk_fn=None):
+    from iq_model.state.mamba3_cpu import materialize_mimo_rank
     features,nxt=parallel_prefill_features(mixer,x,state,chunk_size,chunk_fn=chunk_fn)
+    materialize_mimo_rank(features)
     return project_mamba_features(mixer,features,x.dtype),nxt
 
 def build_model(state,device,dtype,*,target,token,artifact_path):

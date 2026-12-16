@@ -343,6 +343,12 @@ class _RMSNormCPU(nn.Module):
         )
 
 
+def materialize_mimo_rank(features: torch.Tensor) -> None:
+    """Keep the FP32 rank result live before an eager TPU projection cast."""
+    if features.device.type == "tpu" and torch.is_inference_mode_enabled() and not torch.compiler.is_compiling():
+        torch.accelerator.synchronize()
+
+
 class _Mamba3MIMOCore(nn.Module):
     """Parameter set and math of the production upstream Mamba-3 MIMO core
     (mamba_ssm/modules/mamba3.py at MAMBA3_CPU_SOURCE_COMMIT), on plain CPU
@@ -430,7 +436,7 @@ class _Mamba3MIMOCore(nn.Module):
         self.out_proj = nn.Linear(self.d_inner, config.d_model, bias=False, device=device, dtype=dtype)
         nn.init.zeros_(self.out_proj.weight)
 
-    def step(
+    def step_features(
         self,
         u: torch.Tensor,
         state: CPUMamba3State,
@@ -521,8 +527,7 @@ class _Mamba3MIMOCore(nn.Module):
             outpj = self.mimo_o.permute(1, 0, 2).to(torch.float32)
             y = torch.einsum("brnh,rnh->bnh", out_r, outpj)
 
-        out = y.reshape(batch, d_inner).to(u.dtype)
-        out = self.out_proj(out)
+        features = y.reshape(batch, d_inner)
 
         new_state_obj = CPUMamba3State(
             angle=angle_state_new,
@@ -530,7 +535,14 @@ class _Mamba3MIMOCore(nn.Module):
             k=nxt_k,
             v=nxt_v,
         )
-        return out, new_state_obj
+        return features, new_state_obj
+
+    def step(
+        self, u: torch.Tensor, state: CPUMamba3State
+    ) -> tuple[torch.Tensor, CPUMamba3State]:
+        features, new_state = self.step_features(u, state)
+        materialize_mimo_rank(features)
+        return self.out_proj(features.to(u.dtype)), new_state
 
     def _postprocess(
         self,
