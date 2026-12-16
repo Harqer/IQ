@@ -91,7 +91,11 @@ def parallel_chunk(q, k, v, old_k, old_v, initial, log_a, beta, gamma, mimo_x):
     final = initial.float()*prefix[:,:,-1,None,None].exp()+cur_state+prev_state
     return (base+cur+prev).permute(0,2,3,1,4),final
 
-def parallel_prefill(mixer, x, state=None, chunk_size=32, *, chunk_fn=None):
+def mimo_rank_contract(gated, weight):
+    """MIMO rank contraction on FP32 operands; round only after the rank sum."""
+    return torch.einsum('btrnp,rnp->btnp',gated,weight)
+
+def parallel_prefill_features(mixer, x, state=None, chunk_size=32, *, chunk_fn=None):
     """Candidate for IQ's Mamba3CPU checkpoint-compatible module on TPU/CUDA.
     Preserve native CUDA MIMO when already available. No CPU fallback.
     The chunk loop is bounded; all tokens inside a chunk execute in parallel.
@@ -139,8 +143,16 @@ def parallel_prefill(mixer, x, state=None, chunk_size=32, *, chunk_fn=None):
         y=c._postprocess(o.reshape(b*t,r,n,p),z.reshape(b*t,n,p)).reshape(b,t,n,p)
     else:
         zg=z.float().unsqueeze(2)*c.mimo_z.permute(1,0,2).float()[None,None]
-        y=torch.einsum('btrnp,rnp->btnp',o*zg*zg.sigmoid(),c.mimo_o.permute(1,0,2).float())
-    return c.out_proj(y.reshape(b,t,c.d_inner).to(x.dtype)),CPUMamba3State(angle=angles[:,-1],ssm=ss,k=pk,v=pv)
+        y=mimo_rank_contract(o*zg*zg.sigmoid(),c.mimo_o.permute(1,0,2).float())
+    # The rank contraction must finish in FP32 before the projection cast.
+    return y.reshape(b,t,c.d_inner),CPUMamba3State(angle=angles[:,-1],ssm=ss,k=pk,v=pv)
+
+def project_mamba_features(mixer, features, dtype):
+    return mixer.core.out_proj(features.to(dtype))
+
+def parallel_prefill(mixer, x, state=None, chunk_size=32, *, chunk_fn=None):
+    features,nxt=parallel_prefill_features(mixer,x,state,chunk_size,chunk_fn=chunk_fn)
+    return project_mamba_features(mixer,features,x.dtype),nxt
 
 def build_model(state,device,dtype,*,target,token,artifact_path):
     from iq_model.attention.compressed import CompressedContextConfig,CompressedSparseContextAttention

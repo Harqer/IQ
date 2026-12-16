@@ -108,21 +108,28 @@ def dense_mamba_decode(block, residual, state, step, dtype):
     return residual_mlp(block,residual+y[:,None].float(),dtype)
 
 
-def dense_mamba_prefill_tile(block,residual,state,prefill,chunk_tokens,dtype):
-    """Capture a bounded MIMO mixer, from input norm to FP32 residual/state."""
+def dense_mamba_prefill_features(block,residual,state,prefill,chunk_tokens,dtype):
+    """Bounded MIMO graph ending at the FP32 rank contraction, before BF16."""
     x=F.rms_norm(residual.to(dtype),(residual.shape[-1],),block.norm_weight,eps=1e-5)
     with torch.autocast(device_type=x.device.type,enabled=False):
-        y,nxt=prefill(block.mixer,x,state,chunk_size=chunk_tokens)
-    return residual+y.float(),nxt
+        return prefill(block.mixer,x,state,chunk_size=chunk_tokens)
+
+def dense_mamba_prefill_projection(block,residual,features,dtype):
+    """Apply the original rounding boundary and projection, then FP32 residual."""
+    from .model import project_mamba_features
+    with torch.autocast(device_type=features.device.type,enabled=False):
+        return residual+project_mamba_features(block.mixer,features,dtype).float()
 
 
-def prefill_mamba_block(block,residual,state,prefill,tile_fn,mlp_fn,tile_tokens,chunk_tokens,dtype):
+def prefill_mamba_block(block,residual,state,prefill,tile_fn,project_fn,mlp_fn,tile_tokens,chunk_tokens,dtype):
     """Schedule bounded compiled tiles; preserve full-prefix MLP GEMM geometry."""
     dst=state
     outputs=[]
     for piece in residual.split(tile_tokens,dim=1):
-        x,state=tile_fn(block,piece,state,prefill,chunk_tokens,dtype)
-        outputs.append(x)
+        features,state=tile_fn(block,piece,state,prefill,chunk_tokens,dtype)
+        if features.dtype!=torch.float32:
+            raise RuntimeError('Mamba rank contraction must return FP32')
+        outputs.append(project_fn(block,piece,features,dtype))
     store_recurrent_state(dst,state)
     return mlp_fn(block,outputs[0] if len(outputs)==1 else torch.cat(outputs,1),dtype)
 
@@ -431,6 +438,8 @@ class IQSession:
         self.parallel_prefill,self.state_type,self.attention_layers=parallel_prefill,state_type,set(attention_layers)
         self.attention_precision=attention_precision; self.deferred_fusion=deferred_fusion
         self.mamba_prefill_tile=None
+        self.mamba_prefill_features=None
+        self.mamba_prefill_projection=None
         self.mamba_prefill_mlp=None
         if mamba_prefill_compile_backend is not None:
             if ssd_chunk_fn is None: raise ValueError('compiled Mamba prefill requires the canonical SSD chunk function')
@@ -439,7 +448,13 @@ class IQSession:
             # do not nest another compiled executable inside this capture.
             chunk=functools.partial(fixed_ssd_chunk,ssd_chunk_fn,ssd_chunk_tokens)
             self.parallel_prefill=functools.partial(parallel_prefill,chunk_fn=chunk)
-            self.mamba_prefill_tile=compile_inference_graph(dense_mamba_prefill_tile,mamba_prefill_compile_backend)
+            from .model import parallel_prefill_features
+            self.mamba_prefill_features=functools.partial(parallel_prefill_features,chunk_fn=chunk)
+            # Expose the FP32 rank result as an actual executable output. Folding
+            # its BF16 cast into the reduction lowered rank products prematurely
+            # on the captured v5e TPU graph. Leave other fusions intact.
+            self.mamba_prefill_tile=compile_inference_graph(dense_mamba_prefill_features,mamba_prefill_compile_backend)
+            self.mamba_prefill_projection=compile_inference_graph(dense_mamba_prefill_projection,mamba_prefill_compile_backend)
             self.mamba_prefill_mlp=compile_inference_graph(residual_mlp,mamba_prefill_compile_backend)
         self.trace=trace; self.pos=0; self.valid=True; self.states={}; self.static_decode=static_decode
         if type(prefill_tile_tokens) is not int or prefill_tile_tokens not in (8,16,32,64,128): raise ValueError('invalid prefill tile')
@@ -480,7 +495,7 @@ class IQSession:
             total+=state.bytes() if isinstance(state,AttentionCache) else sum(v.numel()*v.element_size() for v in (state.angle,state.ssm,state.k,state.v))
         return total
 
-    def close(self): self.valid=False; self.states.clear(); self.mamba_steps.clear(); self.mamba_decode=None; self.attention_decode=None; self.parallel_prefill=None; self.mamba_prefill_tile=None; self.mamba_prefill_mlp=None
+    def close(self): self.valid=False; self.states.clear(); self.mamba_steps.clear(); self.mamba_decode=None; self.attention_decode=None; self.parallel_prefill=None; self.mamba_prefill_tile=None; self.mamba_prefill_features=None; self.mamba_prefill_projection=None; self.mamba_prefill_mlp=None
 
     @torch.inference_mode()
     def run(self,ids, *, check_finite=True, prefill_observer=None):
@@ -519,7 +534,7 @@ class IQSession:
                             self.trace('layer.ok',layer=b.i,pos=self.pos,tokens=len(ids))
                         continue
                     if b.i not in self.attention_layers and not self.pos and self.mamba_prefill_tile is not None:
-                        x=prefill_mamba_block(b,x,state,self.parallel_prefill,self.mamba_prefill_tile,self.mamba_prefill_mlp,
+                        x=prefill_mamba_block(b,x,state,self.mamba_prefill_features,self.mamba_prefill_tile,self.mamba_prefill_projection,self.mamba_prefill_mlp,
                                               self.prefill_tile_tokens,self.ssd_chunk_tokens,self.dtype)
                         if prefill_observer is not None: prefill_observer(b,residual,x)
                         if self.trace:

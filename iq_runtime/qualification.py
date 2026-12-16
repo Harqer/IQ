@@ -1,7 +1,7 @@
 """Same-input production prefill and decode qualification without mutating a live session."""
 import copy
 import torch
-from .cache import dense_mamba_decode, dense_attention_decode, dense_mamba_prefill_tile, prefill_mamba_block, residual_mlp, fixed_ssd_chunk
+from .cache import dense_mamba_decode, dense_attention_decode, dense_mamba_prefill_features, dense_mamba_prefill_projection, prefill_mamba_block, residual_mlp, fixed_ssd_chunk
 from .backend import eager_scope, precision_scope
 from torch.nn import functional as F
 
@@ -131,8 +131,8 @@ def compare_mamba_prefill_modes(session,block,residual,observed,query,target,ret
                 output,_=block(residual,query,target,retrieval)
             else:
                 state=session.state_type.create(residual.shape[0],block.mixer.config,device=device,kv_dtype=dtype)
-                tile,mlp=(session.mamba_prefill_tile,session.mamba_prefill_mlp) if route=='compiled' else (dense_mamba_prefill_tile,residual_mlp)
-                output=prefill_mamba_block(block,residual,state,session.parallel_prefill,tile,mlp,
+                tile,project,mlp=(session.mamba_prefill_tile,session.mamba_prefill_projection,session.mamba_prefill_mlp) if route=='compiled' else (dense_mamba_prefill_features,dense_mamba_prefill_projection,residual_mlp)
+                output=prefill_mamba_block(block,residual,state,session.mamba_prefill_features,tile,project,mlp,
                                            session.prefill_tile_tokens,session.ssd_chunk_tokens,dtype)
             return output.cpu()
     results={}

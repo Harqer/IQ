@@ -9,9 +9,9 @@ from torch.nn import functional as F
 from iq_durable_fixture import ctx
 import test_iq_durable_decay
 from iq_model.state.mamba3_cpu import CPUConfig, CPUMamba3State, Mamba3CPU
-from iq_runtime.cache import (IQSession, compile_inference_graph, dense_mamba_prefill_tile,
+from iq_runtime.cache import (IQSession, compile_inference_graph, dense_mamba_prefill_features, dense_mamba_prefill_projection,
                               fixed_ssd_chunk, prefill_mamba_block, residual_mlp)
-from iq_runtime.model import parallel_chunk, parallel_prefill
+from iq_runtime.model import parallel_chunk, parallel_prefill, parallel_prefill_features, mimo_rank_contract
 from iq_runtime.qualification import compare_ssd_paths, verify_mamba_prefill_graph
 
 
@@ -46,7 +46,7 @@ class PrefillCompilationTests(unittest.TestCase):
                 with self.subTest(dtype=dtype,length=length):
                     with patch('iq_runtime.cache.compile_inference_graph',wraps=compile_inference_graph) as compile:
                         compiled=new('aot_eager')
-                    self.assertEqual([c.args[0] for c in compile.call_args_list],[dense_mamba_prefill_tile,residual_mlp])
+                    self.assertEqual([c.args[0] for c in compile.call_args_list],[dense_mamba_prefill_features,dense_mamba_prefill_projection,residual_mlp])
                     eager=new(None)
                     addresses={i: tuple(getattr(st,k).data_ptr() for k in ('angle','ssm','k','v')) for i,st in compiled.states.items()}
                     ids=list(range(1,length+1))
@@ -83,9 +83,10 @@ class PrefillCompilationTests(unittest.TestCase):
         for key in ('angle','ssm','k','v'):
             getattr(initial,key).normal_(std=.1)
         actual_state=initial.clone_state()
-        padded=functools.partial(parallel_prefill,chunk_fn=functools.partial(fixed_ssd_chunk,parallel_chunk,8))
+        padded=functools.partial(parallel_prefill_features,chunk_fn=functools.partial(fixed_ssd_chunk,parallel_chunk,8))
         actual=prefill_mamba_block(block,residual,actual_state,padded,
-                                   compile_inference_graph(dense_mamba_prefill_tile,'aot_eager'),
+                                   compile_inference_graph(dense_mamba_prefill_features,'aot_eager'),
+                                   compile_inference_graph(dense_mamba_prefill_projection,'aot_eager'),
                                    compile_inference_graph(residual_mlp,'aot_eager'),8,8,dtype)
         # Independent FP64 per-token state recurrence, with the original
         # full-prefix normalization and MLP and no padded logical tokens.
@@ -100,6 +101,35 @@ class PrefillCompilationTests(unittest.TestCase):
         torch.testing.assert_close(actual,expected,atol=1e-5,rtol=2e-5)
         for key in ('angle','ssm','k','v'):
             torch.testing.assert_close(getattr(actual_state,key),getattr(state,key),atol=1e-5,rtol=2e-5)
+        torch.compiler.reset()
+
+    @torch.inference_mode()
+    def test_rank_contraction_cast_boundary_with_captured_rounding_case(self):
+        # Block 23 v5e rank products at token 0, head 30, feature 10.
+        # BF16 product rounding changes the eventual projected BF16 value.
+        gated=torch.tensor([-18.516828536987305,-13.424567222595215,
+                            -20.030237197875977,-8.875711441040039]).reshape(1,1,4,1,1)
+        weight=torch.tensor([.0859375,.1103515625,.01397705078125,.201171875]).reshape(4,1,1)
+        expected=(gated.double()*weight.double()).sum(2).float().reshape(1,1,1)
+        wrong=(gated*weight).bfloat16().float().sum(2).reshape(1,1,1)
+        self.assertEqual(expected.bfloat16().item(),-5.125)
+        self.assertEqual(wrong.bfloat16().item(),-5.15625)
+
+        block=nn.Module(); block.mixer=nn.Module(); block.mixer.core=nn.Module()
+        block.mixer.core.out_proj=nn.Linear(1,1,bias=False,dtype=torch.bfloat16)
+        block.mixer.core.out_proj.weight.fill_(1)
+        block.norm_weight=torch.ones(1,dtype=torch.bfloat16)
+        residual=torch.zeros(1,1,1)
+        def rank_features(mixer,x,state,chunk_size):
+            return mimo_rank_contract(gated,weight).reshape_as(x),state
+        tile=compile_inference_graph(dense_mamba_prefill_features,'aot_eager')
+        project=compile_inference_graph(dense_mamba_prefill_projection,'aot_eager')
+        features,_=tile(block,residual,None,rank_features,8,torch.bfloat16)
+        self.assertEqual(features.dtype,torch.float32)
+        torch.testing.assert_close(features,expected,atol=1e-6,rtol=0)
+        actual=project(block,residual,features,torch.bfloat16)
+        torch.testing.assert_close(actual,expected.bfloat16().float(),atol=0,rtol=0)
+        self.assertFalse(torch.equal(actual,wrong.bfloat16().float()))
         torch.compiler.reset()
 
     def test_startup_probe_runs_the_actual_graph_before_checkpoint_recovery(self):

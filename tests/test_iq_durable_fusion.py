@@ -7,7 +7,7 @@ import torch
 from torch import nn
 from torch.nn import functional as F
 from iq_runtime.backend import eager_scope
-from iq_runtime.cache import dense_mamba_prefill_tile, residual_mlp
+from iq_runtime.cache import dense_mamba_prefill_features, dense_mamba_prefill_projection, residual_mlp
 from iq_runtime.qualification import compare_mamba_prefill_modes
 from iq_model.state.mamba3_cpu import CPUMamba3State
 
@@ -46,22 +46,22 @@ class FusionTests(unittest.TestCase):
                 return residual_mlp(self,residual+y,torch.float32),None
         block=Block();residual=torch.randn(1,7,8);original=residual.clone()
         def prefill(mixer,x,state,chunk_size):
-            y=mixer.core.out_proj(mixer.core.in_proj(x))
+            y=mixer.core.in_proj(x)
             return y,state
         def compiled(mixer,x,state,chunk_size):
             # Simulate a backend-specific discrepancy at the input to out_proj.
             h=mixer.core.in_proj(x)
             if mode[0]:h=h+.25
-            return mixer.core.out_proj(h),state
+            return h,state
         def compiled_tile(block,residual,state,prefill,chunk_tokens,dtype):
-            return dense_mamba_prefill_tile(block,residual,state,compiled,chunk_tokens,dtype)
+            return dense_mamba_prefill_features(block,residual,state,compiled,chunk_tokens,dtype)
         session=types.SimpleNamespace(device=torch.device('cpu'),dtype=torch.float32,state_type=CPUMamba3State,
-            parallel_prefill=prefill,mamba_prefill_tile=compiled_tile,mamba_prefill_mlp=residual_mlp,
+            mamba_prefill_features=prefill,mamba_prefill_tile=compiled_tile,mamba_prefill_projection=dense_mamba_prefill_projection,mamba_prefill_mlp=residual_mlp,
             prefill_tile_tokens=8,ssd_chunk_tokens=8,deferred_fusion=True)
         norm=F.rms_norm(residual,(8,),block.norm_weight,eps=1e-5)
         with scope(session.device,True):
             y,_=compiled(block.mixer,norm,None,8)
-            observed=residual_mlp(block,residual+y,torch.float32)
+            observed=residual_mlp(block,residual+block.mixer.core.out_proj(y),torch.float32)
         errors={}
         def check(label,a,b):errors[label]=float((a-b).abs().max())
         with patch('iq_runtime.qualification.eager_scope',scope):
