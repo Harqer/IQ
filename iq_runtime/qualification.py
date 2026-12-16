@@ -94,6 +94,60 @@ def verify_mamba_rank_precision(device,backend,deferred):
 
 
 @torch.inference_mode()
+def verify_mamba_bc_norm(device, dtype, backend, deferred):
+    """Captured BF16 rounding-midpoint check before model recovery.
+
+    Use the sensitive 128-channel input from Block 13 with a synthetic
+    scale vector except for lane 119; retain the original rank/tile geometry.
+    Run the real shared B/C module, independently rounded on CPU in FP64.
+    """
+    from iq_model.state.mamba3_cpu import _RMSNormCPU
+    from .backend import compile_inference_graph
+
+    row = torch.tensor([
+        -0.23046875, 0.07763671875, -0.5703125, -1.3359375, -1.6640625, -1.0390625, -1.7265625, -1.984375,
+        -0.28125, -0.041259765625, -1.765625, -1.671875, -1.265625, -1.6484375, 0.7421875, -0.5859375,
+        -0.98046875, -0.431640625, -0.7890625, -0.55078125, -1.1796875, -0.56640625, -0.56640625, -1.796875,
+        -1.5546875, -1.2109375, -0.75, -1.9921875, -1.6640625, -0.90625, -0.84375, -0.90234375,
+        -1.5390625, -2.359375, -0.302734375, -1.03125, 0.076171875, -1.125, -1.7890625, -0.01495361328125,
+        -0.58984375, -2.078125, -3.8125, -0.80078125, -1.1953125, -0.98828125, -1.0, -0.5859375,
+        -0.70703125, 1.3828125, -0.490234375, -1.390625, -1.515625, -1.875, -1.796875, -1.3046875,
+        0.197265625, -1.3359375, -0.8359375, -1.2890625, -0.126953125, -1.125, -1.3515625, -1.703125,
+        -0.953125, -2.3125, -0.66015625, -0.55859375, -0.03759765625, -0.9921875, -0.921875, -0.466796875,
+        -0.50390625, -2.296875, -0.65234375, -0.328125, -0.431640625, 0.15625, -0.5390625, -0.90234375,
+        -1.125, -1.0390625, 0.162109375, -0.984375, -0.1396484375, -0.455078125, 0.059814453125, -1.15625,
+        0.578125, -1.6015625, -0.5234375, -1.703125, 0.73828125, -1.203125, -1.609375, -0.2392578125,
+        -0.9140625, -1.125, -1.8125, -0.369140625, -1.09375, -0.65625, -1.3359375, 1.03125,
+        -0.25390625, -1.3359375, -2.3125, -0.58203125, -1.390625, -1.6328125, -0.95703125, -1.9375,
+        -0.255859375, -0.8203125, -0.279296875, -0.703125, -0.236328125, -1.4453125, -1.46875, -1.8359375,
+        -2.8125, -0.23046875, -1.296875, -0.51171875, -0.328125, -0.75390625, -0.64453125, -0.8046875,
+    ], dtype=dtype, device="cpu")
+    x = row.reshape(1,1,1,1,128).expand(1,6,4,1,128).contiguous()
+    weight = torch.ones(128, dtype=dtype, device="cpu")
+    weight[119] = 0.96484375
+    xd = x.double()
+    expected = (xd * weight.double() / (xd.square().mean(-1,keepdim=True)+1e-5).sqrt()).to(dtype)
+    if dtype == torch.bfloat16 and expected[0,0,2,0,119].item() != -1.4609375:
+        raise RuntimeError("BF16 midpoint fixture changed")
+    module = _RMSNormCPU(128, eps=1e-5, device="cpu", dtype=dtype)
+    module.weight.copy_(weight)
+    module = module.to(device).eval()
+    inp = x.to(device)
+    paths = [('eager', module)]
+    if backend is not None:
+        paths.append(('compiled', compile_inference_graph(module,backend)))
+    with eager_scope(device,deferred), precision_scope(device), torch.autocast(device_type=device.type,enabled=False):
+        for label, fn in paths:
+            actual = fn(inp).cpu()
+            if actual.dtype != dtype:
+                raise RuntimeError(label + " B/C RMSNorm output dtype changed")
+            torch.testing.assert_close(actual,expected,atol=0,rtol=0,
+                                       msg=label+" B/C RMSNorm midpoint rounding")
+    return {"dtype": str(dtype), "elements": x.numel(), "eager": True,
+            "compiled": backend is not None, "parity": True}
+
+
+@torch.inference_mode()
 def verify_mamba_prefill_graph(device,dtype,policy,atol,rtol):
     """Exercise the real compiled prefill entry points before checkpoint download."""
     from types import SimpleNamespace

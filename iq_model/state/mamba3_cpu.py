@@ -332,6 +332,17 @@ class _RMSNormCPU(nn.Module):
         nn.init.ones_(self.weight)
 
     def forward(self, x: torch.Tensor, z: torch.Tensor | None = None) -> torch.Tensor:
+        if z is None and self.group_size is None and self.bias is None:
+            # B/C use one native FP32 RMSNorm followed by the checkpoint's
+            # existing activation-dtype rounding point. In Block 13, a
+            # handwritten mean/sqrt/reciprocal path diverged across TPU
+            # eager and compiled execution at a BF16 rounding midpoint.
+            # Keep grouped/gated normalization on the original source port.
+            with torch.autocast(device_type=x.device.type, enabled=False):
+                normalized = F.rms_norm(
+                    x.float(), (x.shape[-1],), self.weight.float(), eps=self.eps
+                )
+            return normalized.to(x.dtype)
         return _rms_norm_ref_cpu(
             x,
             self.weight,
