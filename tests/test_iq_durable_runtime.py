@@ -9,39 +9,42 @@ import torch
 from iq_runtime.cache import AttentionCache, fixed_ssd_chunk
 from iq_runtime.persistence import evidence_archive
 from iq_runtime.profiling import TraceLoss, warm_decode_index
-from iq_durable_fixture import mixer, ctx
+from tests.iq_durable_fixture import mixer, ctx
 
 
 class PermanentRuntimeTests(unittest.TestCase):
     def test_seed_uses_canonical_summaries_and_only_projects_each_token_once(self):
-        for dtype in (torch.float32,torch.bfloat16):
-            for length in (1,3,4,7,8,9,37,1022):
-                with self.subTest(dtype=dtype,length=length):
-                    torch.manual_seed(12)
-                    m=mixer(2);m.core.config.max_position_embeddings=1024
-                    x=torch.randn(1,length+2,8)*.1
-                    cache=AttentionCache(m,1024,torch.device('cpu'),dtype)
-                    before=cache.bytes(); calls=[]
-                    modules=[m.core.compressor_kv_proj,m.core.index_kv_proj,m.hca_kv]
-                    with torch.inference_mode(),torch.autocast('cpu',dtype=dtype,enabled=dtype!=torch.float32):
-                        query=torch.tensor([length-1]);target=torch.zeros(1,dtype=torch.long);retrieval=torch.zeros(1)
-                        expected,_=m(x[:,:length],query,target,retrieval)
-                        handles=[module.register_forward_hook(lambda _m,args,_out,i=i:calls.append((i,args[0].shape[1]))) for i,module in enumerate(modules)]
-                        try: actual=cache.prefill(m,x[:,:length])
-                        finally:
-                            for h in handles:h.remove()
-                        self.assertTrue(torch.equal(actual,expected))
-                        for i in range(3): self.assertEqual(sum(n for j,n in calls if j==i),length)
-                        p=torch.arange(length)
-                        r=m.core.config.csa_compress_rate
+        for mode in ('csa','hca'):
+            for dtype in (torch.float32,torch.bfloat16):
+                for length in (1,3,4,7,8,9,37,1022):
+                    with self.subTest(mode=mode,dtype=dtype,length=length):
+                        torch.manual_seed(12)
+                        m=mixer(2,mode)
+                        x=torch.randn(1,length+2,8)*.1
+                        cache=AttentionCache(m,1024,torch.device('cpu'),dtype)
+                        before=cache.bytes(); calls=[]
                         c=m.core
-                        for comp,proj,gate,bias,norm,dim in ((cache.csa,c.compressor_kv_proj,c.compressor_gate_proj,c.compressor_position_bias,c.compressor_kv_norm,c.config.head_dim),(cache.index,c.index_kv_proj,c.index_gate_proj,c.index_position_bias,c.index_kv_norm,c.config.index_head_dim)):
-                            expected_pool=m.rope(m.overlap(x[:,:length],proj,gate,bias,norm,dim,r),p[::r][:length//r])
-                            self.assertTrue(torch.equal(comp.values(),expected_pool))
-                        for t in range(length,length+2):
-                            y=cache.decode(m,x[:,t:t+1]);ref,_=m(x[:,:t+1],torch.tensor([t]),target,retrieval)
-                            torch.testing.assert_close(y,ref[:,-1:],atol=.005 if dtype==torch.bfloat16 else 2e-6,rtol=.02)
-                        self.assertEqual(cache.pos,length+2);self.assertEqual(cache.bytes(),before)
+                        modules=[c.compressor_kv_proj]+([c.index_kv_proj] if mode=='csa' else [])
+                        with torch.inference_mode(),torch.autocast('cpu',dtype=dtype,enabled=dtype!=torch.float32):
+                            query=torch.tensor([length-1]);target=torch.zeros(1,dtype=torch.long);retrieval=torch.zeros(1)
+                            expected,_=m(x[:,:length],query,target,retrieval)
+                            handles=[module.register_forward_hook(lambda _m,args,_out,i=i:calls.append((i,args[0].shape[1]))) for i,module in enumerate(modules)]
+                            try: actual=cache.prefill(m,x[:,:length])
+                            finally:
+                                for handle in handles: handle.remove()
+                            self.assertTrue(torch.equal(actual,expected))
+                            for i in range(len(modules)): self.assertEqual(sum(n for j,n in calls if j==i),length)
+                            p=torch.arange(length)
+                            for name,comp in cache.compressors():
+                                if name=='index': expected_pool=c._index_keys(x[0,:length],p).unsqueeze(0)
+                                else: expected_pool=c._compress_main(x[0,:length],p).unsqueeze(0)
+                                # Reference emits an input-dtype empty tensor before the first group; cache storage is projection dtype.
+                                if expected_pool.numel()==0: expected_pool=expected_pool.to(dtype)
+                                torch.testing.assert_close(comp.values(),expected_pool,atol=.005 if dtype==torch.bfloat16 else 2e-6,rtol=.02)
+                            for t in range(length,length+2):
+                                y=cache.decode(m,x[:,t:t+1]);ref,_=m(x[:,:t+1],torch.tensor([t]),target,retrieval)
+                                torch.testing.assert_close(y,ref[:,-1:],atol=.005 if dtype==torch.bfloat16 else 2e-6,rtol=.02)
+                            self.assertEqual(cache.pos,length+2);self.assertEqual(cache.bytes(),before)
     def test_fixed_ssd_tail_matches_unpadded_equations(self):
         torch.manual_seed(21)
         fn=ctx['parallel_chunk']

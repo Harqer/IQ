@@ -1,11 +1,11 @@
-"""Schema-10 continuation: original objective, cursor and schedule; single authorized writer."""
+"""Schema-11 alternating attention recalibration; single authorized writer."""
 import copy, hashlib, io, json, math, random, re, tempfile, time, importlib.metadata, contextlib
 from pathlib import Path
 from concurrent.futures import ThreadPoolExecutor
 import torch
 from torch.nn import functional as F
 from torch.utils.checkpoint import checkpoint as recompute
-from .config import BUCKET,PREFIX,STAGES,BATCH,TOTAL,TOKEN_TOTAL,context,positions,training_end,MEMORY_RESERVE_BYTES
+from .config import BUCKET,PREFIX,FUSED_PREFIX,SCHEMA,ARCHITECTURE,STAGES,BATCH,TOTAL,TOKEN_TOTAL,context,positions,training_end,MEMORY_RESERVE_BYTES
 from .checkpoint import StorageBudget, select_manifest
 from .backend import precision_scope
 API=None
@@ -47,31 +47,13 @@ def cpu(x):
 def named_trainable(model):
     return {n:p for n,p in model.named_parameters() if p.requires_grad}
 
-def legacy_names(model,state):
-    # Schema 10 was written by the recovered trainer: one optimizer group in
-    # model.parameters() order, six Fused modules, attention.state_dict() in
-    # registration order. Derive from the saved ordered layer maps, not new order.
-    current=named_trainable(model); names=[]
-    from .config import LAYERS
-    attention=state.get('attention',{})
-    if set(map(str,attention))!=set(map(str,LAYERS)): raise RuntimeError('Legacy optimizer migration requires original ordered six-layer attention maps')
-    for i in LAYERS:
-        layer=attention.get(str(i),attention.get(i))
-        for k,v in layer.items():
-            n=f'blocks.{i-1}.mixer.{k}'
-            if n in current:
-                if v.shape!=current[n].shape or v.dtype!=current[n].dtype: raise RuntimeError('Legacy parameter identity mismatch: '+n)
-                names.append(n)
-    if len(names)!=len(current) or set(names)!=set(current): raise RuntimeError('Legacy optimizer parameter mapping incomplete')
-    return names
-
 def restore_optimizer(model,state,device):
     candidates=[v for v in state.values() if isinstance(v,dict) and isinstance(v.get('param_groups'),list) and isinstance(v.get('state'),dict)]
     if len(candidates)!=1: raise RuntimeError('Cannot uniquely identify original optimizer')
     saved={'state':candidates[0]['state'],'param_groups':copy.deepcopy(candidates[0]['param_groups'])}; groups=saved['param_groups']; current=named_trainable(model)
     if len(groups)!=1: raise RuntimeError('Original optimizer parameter groups differ; refuse reset')
     group=groups[0]; keys=group['params']; names=group.get('param_names')
-    if names is None: names=legacy_names(model,state)
+    if names is None: raise RuntimeError('Schema 11 requires explicit optimizer parameter identities')
     if not isinstance(names,(list,tuple)) or len(keys)!=len(names) or len(set(keys))!=len(keys) or len(set(names))!=len(names) or set(names)!=set(current) or set(saved['state'])!=set(keys): raise RuntimeError('Optimizer parameter identity mismatch')
     params=[current[n] for n in names]
     for key,p in zip(keys,params):
@@ -83,17 +65,46 @@ def restore_optimizer(model,state,device):
     opt.load_state_dict(saved)
     return opt
 
+
+def start_recalibration(source,manifest,lr_override=None):
+    """Create an uncommitted, fresh calibration root without editing fused artifacts."""
+    from .model import migrate_fused_attention
+    if source.get('schema')!=10 or manifest.get('schema')!=10: raise ValueError('fused source required')
+    config,attention=migrate_fused_attention(source)
+    opt_candidates=[v for v in source.values() if isinstance(v,dict) and isinstance(v.get('param_groups'),list) and isinstance(v.get('state'),dict)]
+    if len(opt_candidates)!=1 or len(opt_candidates[0]['param_groups'])!=1: raise RuntimeError('Cannot identify source optimizer hyperparameters')
+    group=opt_candidates[0]['param_groups'][0]
+    lr=float(group['lr'] if lr_override is None else lr_override)
+    if not math.isfinite(lr) or lr<=0: raise ValueError('invalid recalibration learning rate')
+    meta=copy.deepcopy(source['migration']); meta.update(start_step=0,start_lr=lr,seed=meta['seed']+source['step'])
+    state={'schema':SCHEMA,'config':config,'attention':attention,'step':0,'tokens_seen':0,'optimizer_updates':0,
+           'cursor':copy.deepcopy(source['cursor']),'migration':meta,'scaler':{},
+           'calibration_source':{'sha256':manifest['training_sha256'],'step':source['step']},
+           'initial_optimizer':{'lr':lr,'betas':list(group['betas']),'eps':group['eps'],'weight_decay':group['weight_decay'],'amsgrad':group.get('amsgrad',False)}}
+    if 'datasets_version' in source: state['datasets_version']=source['datasets_version']
+    root={'schema':SCHEMA,'step':0,'tokens_seen':0,'training_sha256':manifest['training_sha256']}
+    return state,root
+
+
+def fresh_recalibration_optimizer(model,state,device):
+    if state.get('schema')!=SCHEMA or state.get('step')!=0 or state.get('optimizer_updates')!=0 or 'optimizer' in state:
+        raise RuntimeError('Fresh optimizer only permitted at the uncommitted calibration root')
+    named=named_trainable(model); kwargs=dict(state['initial_optimizer'])
+    kwargs['betas']=tuple(kwargs['betas'])
+    return torch.optim.AdamW([{'params':list(named.values()),'param_names':list(named)}],
+                            **kwargs,fused=device.type=='cuda',foreach=False)
+
 class Data:
     """New deterministic FineWeb-Edu continuation stream; no claim of old cursor parity."""
-    def __init__(self,tokenizer,state,step):
+    def __init__(self,tokenizer,state,step,*,legacy=False):
         from datasets import load_dataset
-        self.tok=tokenizer; self.meta=copy.deepcopy(state['migration'])
+        self.tok=tokenizer; self.meta=copy.deepcopy(state['migration']); self.legacy=legacy; self.prefix=FUSED_PREFIX if legacy else PREFIX
         self.version=importlib.metadata.version('datasets')
         if state.get('datasets_version',self.version)!=self.version: raise RuntimeError('Dataset library version differs from saved continuation')
         if not re.fullmatch('[0-9a-f]{40}',str(self.meta['revision'])): raise RuntimeError('Dataset must be pinned to saved revision')
         self.stream=load_dataset(self.meta['dataset'],self.meta['dataset_config'],split='train',streaming=True,revision=self.meta['revision']).skip(self.meta['skip_docs'])
         self.cursor=copy.deepcopy(state['cursor'])
-        if state['schema']!=10 or self.cursor.get('stream') is None or not isinstance(self.cursor.get('buffer'),list): raise RuntimeError('Cannot resume without saved dataset cursor')
+        if state['schema']!=(10 if legacy else SCHEMA) or self.cursor.get('stream') is None or not isinstance(self.cursor.get('buffer'),list): raise RuntimeError('Cannot resume without saved dataset cursor')
         if self.cursor['stream'] is not None: self.stream.load_state_dict(self.cursor['stream'])
         self.it=iter(self.stream); self.buffer=list(self.cursor['buffer']); self.cache_paths=paths()
     def row(self,step,t):
@@ -108,6 +119,13 @@ class Data:
             answer=self.tok(f' {val}',add_special_tokens=False)['input_ids']
             start=rng.randrange(0,max(1,t//2-len(prefix))); ids[start:start+len(prefix)]=prefix
             tail=question+answer; ids[-len(tail):]=tail; q=t-len(answer); target=start//4
+            if not self.legacy:
+                text=f'The access code for key {key} is {val}.\n'
+                offset=text.index(f' is {val}')+4
+                encoded=self.tok(text,add_special_tokens=False,return_offsets_mapping=True)
+                answer_positions=[j for j,(a,b) in enumerate(encoded['offset_mapping']) if a<offset+len(str(val)) and b>offset]
+                if not answer_positions or encoded['input_ids']!=prefix: raise RuntimeError('Cannot identify retrieval value span')
+                target=(start+answer_positions[-1])//4
             labels=ids[1:]; labels[:q]=[-100]*q
         cur={'stream':copy.deepcopy(self.stream.state_dict()),'buffer':list(self.buffer)}
         return {'ids':torch.tensor(ids[:-1]),'labels':torch.tensor(labels),'query':torch.tensor(q),'target':torch.tensor(target),'retrieval':torch.tensor(float(retrieval))},cur
@@ -138,7 +156,7 @@ class Data:
 
     def cached_rows(self,start,cursor):
         for p in sorted(self.cache_paths):
-            m=re.fullmatch(re.escape(PREFIX)+r'/train\.cache/(\d+)-(\d+)-([0-9a-f]{64})\.pt',p)
+            m=re.fullmatch(re.escape(self.prefix)+r'/train\.cache/(\d+)-(\d+)-([0-9a-f]{64})\.pt',p)
             if not m or not int(m[1])<=start<int(m[2]): continue
             raw=get(p)
             if sha(raw)!=m[3]: raise IOError('Data cache checksum mismatch')
@@ -152,7 +170,7 @@ class Data:
     def qualify_legacy_cursor(self,state,step,event):
         if 'datasets_version' in state:
             event('dataset.version_verified',version=self.version); return
-        if step==TOTAL: return
+        if step==TOTAL: raise RuntimeError('No legacy stream transition available to prove dataset version')
         initial=copy.deepcopy(self.cursor); checked=0
         try:
             while checked<64 and step<TOTAL:
@@ -180,11 +198,11 @@ class Data:
         for step in range(start,end):
             before=copy.deepcopy(self.cursor); row,after=self.row(step,context(step)[0]); self.cursor=after; rows.append({'step':step,'batch':row,'before':before,'after':after})
         for row in rows: self.validate_cached_row(row)
-        raw=pack({'meta':self.meta,'rows':rows}); p=f'{PREFIX}/train.cache/{start:06d}-{end:06d}-{sha(raw)}.pt'; put(p,raw); self.cache_paths[p]=True
+        raw=pack({'meta':self.meta,'rows':rows}); p=f'{self.prefix}/train.cache/{start:06d}-{end:06d}-{sha(raw)}.pt'; put(p,raw); self.cache_paths[p]=True
         return rows
 
 class RemoteWriter:
-    def __init__(self,parent,event=None): self.parent=parent; self.pool=ThreadPoolExecutor(max_workers=1); self.future=None; self.event=event; self.pending_step=None
+    def __init__(self,parent,event=None,source_sha=None): self.parent=parent; self.source_sha=source_sha; self.pool=ThreadPoolExecutor(max_workers=1); self.future=None; self.event=event; self.pending_step=None
     def wait(self):
         if self.future is not None:
             f=self.future; self.future=None; self.parent=f.result()
@@ -198,7 +216,7 @@ class RemoteWriter:
         with tempfile.TemporaryDirectory() as d:
             f=Path(d)/'checkpoint.pt'; torch.save(s,f); validate_snapshot(s,torch.load(f,map_location='cpu',weights_only=True,mmap=True)); h=path_sha(f); stem=f'{PREFIX}/checkpoints/{s["step"]:06d}-{h}'
             p=stem+'.pt'; mp=stem+'.json'
-            m={'schema':10,'step':s['step'],'tokens_seen':s['tokens_seen'],'training_sha256':h,'parent':parent,'path':p,'manifest_path':mp}
+            m={'schema':SCHEMA,'architecture':ARCHITECTURE,'source_sha256':self.source_sha,'step':s['step'],'tokens_seen':s['tokens_seen'],'training_sha256':h,'parent':parent,'path':p,'manifest_path':mp}
             manifest_bytes=canonical(m)
             # One local reservation covers the payload and manifest. The bucket has no cross-VM CAS.
             with BUDGET.lock:
@@ -283,7 +301,7 @@ def training_admission(model,opt,acc,context_len,batch):
     for b in model.blocks:
         z=getattr(b.mixer.core,'config',None)
         if hasattr(z,'index_n_heads'):
-            k=context_len//z.csa_compress_rate; h=context_len//z.hca_compress_rate; q=min(context_len,128)
+            k=context_len//z.csa_compress_rate if b.mixer.mode=='csa' else 0; h=context_len//z.hca_compress_rate if b.mixer.mode=='hca' else 0; q=min(context_len,128)
             layer_work=max(layer_work,4*batch*q*(4*z.index_n_heads*k+4*z.num_attention_heads*(k+h+z.sliding_window)+2*min(k,z.index_topk)*z.head_dim)+4*batch*(context_len*z.hidden_size*8+(min(context_len,z.sliding_window+q)+h+2*(z.sliding_window+min(k,z.index_topk)+h))*z.head_dim+q*z.num_attention_heads*z.head_dim))
         else:
             z=b.mixer.config; chunks=math.ceil(context_len/8)
@@ -299,7 +317,7 @@ def run_training(model, opt, data, state, manifest, device, dtype, settings, eve
         raise RuntimeError('Training requires explicit publication consent and an accelerator')
     if manifests()[0]['training_sha256']!=manifest['training_sha256']: raise RuntimeError('Checkpoint advanced; restart recovery')
     step=manifest['step']; updates=state['optimizer_updates']; cursor=copy.deepcopy(data.cursor)
-    if data.meta['start_lr'] is None: raise RuntimeError('Missing schema-10 scheduler origin')
+    if data.meta['start_lr'] is None: raise RuntimeError('Missing recalibration scheduler origin')
     origin=data.meta['start_step']; start_lr=data.meta['start_lr']
     end_step=training_end(step,settings.train_rows)
     def lr_at(s):
@@ -315,10 +333,10 @@ def run_training(model, opt, data, state, manifest, device, dtype, settings, eve
     # Conservative publication cost estimate (actual serialized bytes are checked again).
     checkpoint_bytes=max(1,checkpoint_bytes or 600*1024**2)+1024**2
     BUDGET.check(checkpoint_bytes)
-    writer=RemoteWriter(manifest['training_sha256'],event); pool=ThreadPoolExecutor(max_workers=1); model.train()
+    writer=RemoteWriter(manifest['training_sha256'],event,state['calibration_source']['sha256']); pool=ThreadPoolExecutor(max_workers=1); model.train()
     pending=None; qualified=set()
     def snapshot():
-        return {'schema':10,'config':state['config'],'attention':model.attention(),'optimizer':cpu(opt.state_dict()),'step':step,'tokens_seen':positions(step),'optimizer_updates':updates,'cursor':copy.deepcopy(cursor),'migration':copy.deepcopy(data.meta),'scaler':scaler.state_dict() if scaler.is_enabled() else saved_scaler,'datasets_version':data.version}
+        return {'schema':SCHEMA,'calibration_source':copy.deepcopy(state['calibration_source']),'config':state['config'],'attention':model.attention(),'optimizer':cpu(opt.state_dict()),'step':step,'tokens_seen':positions(step),'optimizer_updates':updates,'cursor':copy.deepcopy(cursor),'migration':copy.deepcopy(data.meta),'scaler':scaler.state_dict() if scaler.is_enabled() else saved_scaler,'datasets_version':data.version}
     event('training.resume',step=step,end_step=end_step,updates=updates,backend=str(device),batch_override=settings.batch_override)
     try:
         while step<end_step:

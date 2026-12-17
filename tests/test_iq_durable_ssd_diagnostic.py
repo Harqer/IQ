@@ -6,8 +6,8 @@ from unittest.mock import patch
 import torch
 from torch import nn
 from torch.nn import functional as F
-from iq_durable_fixture import ctx
-import test_iq_durable_decay
+from tests.iq_durable_fixture import ctx
+from tests import test_iq_durable_decay
 from iq_model.state.mamba3_cpu import CPUConfig, CPUMamba3State, Mamba3CPU, materialize_mimo_rank
 from iq_runtime.cache import (IQSession, compile_inference_graph, dense_mamba_prefill_features, dense_mamba_prefill_projection,
                               fixed_ssd_chunk, prefill_mamba_block, residual_mlp, dense_mamba_decode_features, dense_mamba_decode_output)

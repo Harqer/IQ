@@ -157,7 +157,10 @@ def _naive_mamba3_step(
     a_val = torch.where(a_val >= 0, 1.0 + a_val, torch.reciprocal(1.0 - a_val))
     a_mat = (-a_val).clamp(max=-a_floor)
     dt = F.softplus(dd_dt.to(torch.float32) + params["dt_bias"])
-    trap = torch.sigmoid(trap_raw)
+    # Independent FP64 oracle: quantize the projected logits, not the gate.
+    # BF16 sigmoid would round the coefficient before the FP32 recurrence.
+    trap = torch.sigmoid(trap_raw.double())
+    previous_gate = torch.sigmoid(-trap_raw.double())
 
     b4 = b_raw.reshape(batch, rank, 1, d_state)
     c4 = c_raw.reshape(batch, rank, 1, d_state)
@@ -186,8 +189,8 @@ def _naive_mamba3_step(
     k_rot = torch.cat([k0 * cos - k1 * sin, k0 * sin + k1 * cos], dim=-1).to(u.dtype)
 
     alpha = torch.exp(a_mat * dt)
-    beta = (1.0 - trap.to(torch.float32)) * dt * alpha
-    gamma = trap.to(torch.float32) * dt
+    beta = (previous_gate * dt.double() * alpha.double()).float()
+    gamma = (trap * dt.double()).float()
     x_proj = params["mimo_x"].permute(1, 0, 2)
     x_vals = x4.to(torch.float32)[:, None] * x_proj[None]
     xs_vals = state["v"].to(torch.float32)[:, None] * x_proj[None]

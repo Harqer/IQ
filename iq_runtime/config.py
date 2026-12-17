@@ -4,12 +4,18 @@ from typing import Optional
 
 BUCKET = 'syndicatewaah/iq-mamba3-fused'
 REV = '2efd85219b21efd3fd432635113dec48c9e46c74'
-PREFIX = 'v10-continuation'
+FUSED_PREFIX = 'v10-continuation'
+PREFIX = 'v11-alternating-csa-hca'
+ARCHITECTURE = 'mamba3-mimo-csa-hca-alternating-v1'
+SCHEMA = 11
 STAGES = ((512,977),(1024,977),(2048,977),(4096,1587))
 BATCH = {512:4,1024:2,2048:1,4096:1}
 TOTAL = sum(n for _, n in STAGES)
 TOKEN_TOTAL = sum(t*n for t,n in STAGES)
-LAYERS = (4,8,12,16,20,24)
+CSA_LAYERS = (4,12,20)
+HCA_LAYERS = (8,16,24)
+LAYERS = tuple(sorted(CSA_LAYERS+HCA_LAYERS))
+ATTENTION_MODES = {**dict.fromkeys(CSA_LAYERS,'csa'),**dict.fromkeys(HCA_LAYERS,'hca')}
 LEGACY_ROOT_SHA = '314adbadaa8133b22ee19be8d20bf745895e241d1cf271dbd362cb8ef5817712'
 MIN_STEP = 1053
 KNOWN_MANIFEST_SHA = '6745850f7d44d5f754ec049fb30e8ce3287ea8bf869fda868d5f43dfdb98e570'
@@ -44,6 +50,7 @@ class Settings:
     compiler_cache_max_mib: int = 512
     evidence_max_mib: int = 512
     reuse_qualification: bool = True
+    recalibration_lr: Optional[float] = None # default: saved fused learning rate, with fresh optimizer
     train_rows: Optional[int] = 100 # additional source rows, not optimizer updates; None = finish curriculum
     checkpoint_every_updates: int = 5
     batch_override: Optional[int] = None # None preserves checkpoint curriculum policy
@@ -68,6 +75,9 @@ class Settings:
         if type(self.tpu_prefill_tile_tokens) is not int or self.tpu_prefill_tile_tokens not in (8,16,32,64,128): raise ValueError('invalid TPU projection tile')
         if type(self.tpu_ssd_chunk_tokens) is not int or self.tpu_ssd_chunk_tokens not in (8,16,32) or self.tpu_prefill_tile_tokens<self.tpu_ssd_chunk_tokens: raise ValueError('TPU SSD chunk must be 8, 16 or 32 and fit projection tile')
         if self.compile_mamba_decode is not None and type(self.compile_mamba_decode) is not bool: raise ValueError('compile_mamba_decode must be bool or None')
+        if self.recalibration_lr is not None:
+            import math
+            if isinstance(self.recalibration_lr,bool) or not isinstance(self.recalibration_lr,(int,float)) or not math.isfinite(self.recalibration_lr) or self.recalibration_lr<=0: raise ValueError('invalid recalibration_lr')
         if self.mode=='train' and self.backend=='cpu_int8': raise ValueError('CPU training is prohibited')
         for name in ('max_new_tokens','checkpoint_every_updates','cpu_context_limit','train_rows','batch_override','bucket_budget_gib','overflow_retries'):
             x=getattr(self,name)
