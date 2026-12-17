@@ -1,4 +1,4 @@
-"""Inference-only cache for the recovered IQ schema-10 Fused module.
+"""Inference-only cache for separate IQ CSA/HCA attention layers.
 Single request, batch=1, fixed capacity, append-only, no speculative rollback.
 No model weights, new learned parameters, or hosted inference dependencies.
 """
@@ -52,14 +52,14 @@ def fused_attention_values(q,keys,selected,hca,local_mask,csa_mask,hca_mask,sink
         sl=torch.einsum('bqhd,bkd->bqhk',q32,local32)*scale
         if local_mask is not None:
             sl=sl.masked_fill(~local_mask,-torch.inf)
-        sc=(torch.einsum('bqhd,bqkd->bqhk',q32,csa32)*scale).masked_fill(~csa_mask,-torch.inf)
-        sh=(torch.einsum('bqhd,bkd->bqhk',q32,hca32)*scale).masked_fill(~hca_mask,-torch.inf)
+        sc=(torch.einsum('bqhd,bqkd->bqhk',q32,csa32)*scale).masked_fill(~csa_mask,-torch.inf) if selected.shape[2] else sl[...,:0]
+        sh=(torch.einsum('bqhd,bkd->bqhk',q32,hca32)*scale).masked_fill(~hca_mask,-torch.inf) if hca.shape[1] else sl[...,:0]
         sink=sinks.float()[None,None,:,None].expand(q.shape[0],q.shape[1],-1,1)
         logits=torch.cat((sl,sc,sh,sink),-1)
         wl,wc,wh,_=logits.softmax(-1).to(keys.dtype).split((keys.shape[1],selected.shape[2],hca.shape[1],1),-1)
-        y=(torch.einsum('bqhk,bkd->bqhd',wl.float(),local32)
-           +torch.einsum('bqhk,bqkd->bqhd',wc.float(),csa32)
-           +torch.einsum('bqhk,bkd->bqhd',wh.float(),hca32))
+        y=torch.einsum('bqhk,bkd->bqhd',wl.float(),local32)
+        if selected.shape[2]: y=y+torch.einsum('bqhk,bqkd->bqhd',wc.float(),csa32)
+        if hca.shape[1]: y=y+torch.einsum('bqhk,bkd->bqhd',wh.float(),hca32)
         return y.to(keys.dtype)
 
 
@@ -305,12 +305,20 @@ class AttentionCache:
     def __init__(self, mixer, capacity, device, dtype):
         z = mixer.core.config
         if z.direct_token_indexer or z.normalize_candidate_nonrotary_only:
-            raise ValueError('unsupported attention configuration for schema-10 cache')
+            raise ValueError('unsupported compressed attention configuration')
         self.capacity, self.pos, self.window = capacity, 0, z.sliding_window
         self.local = torch.zeros((1,self.window,z.head_dim),device=device,dtype=dtype)
-        self.csa = CompressorCache(z.csa_compress_rate,z.head_dim,capacity,device,dtype,True)
-        self.index = CompressorCache(z.csa_compress_rate,z.index_head_dim,capacity,device,dtype,True)
-        self.hca = CompressorCache(z.hca_compress_rate,z.head_dim,capacity,device,dtype,False)
+        self.mode=mixer.mode
+        if self.mode not in ('csa','hca'): raise ValueError('invalid attention mode')
+        self.csa = CompressorCache(z.csa_compress_rate,z.head_dim,capacity,device,dtype,True) if self.mode!='hca' else None
+        self.index = CompressorCache(z.csa_compress_rate,z.index_head_dim,capacity,device,dtype,True) if self.mode!='hca' else None
+        self.hca = CompressorCache(z.hca_compress_rate,z.head_dim,capacity,device,dtype,False) if self.mode!='csa' else None
+
+    def compressors(self):
+        return tuple((name,comp) for name,comp in (('csa',self.csa),('index',self.index),('hca',self.hca)) if comp is not None)
+
+    def emits(self):
+        return tuple(comp is not None and (self.pos+1)%comp.rate==0 for comp in (self.csa,self.hca))
 
     def prefill(self,m,x):
         """Use the canonical attention forward and seed its cache in one pass."""
@@ -341,29 +349,32 @@ class AttentionCache:
             lp=torch.arange(max(0,self.pos-self.window+1),self.pos,device=x.device)
             keys=torch.cat((self.local.index_select(1,lp%self.window),local),1) if self.pos else local
             keypos=torch.cat((lp,p))
-        self.csa.append(c.compressor_kv_proj(x),c.compressor_gate_proj(x),c.compressor_position_bias,c.compressor_kv_norm,m.rope)
-        self.index.append(c.index_kv_proj(x),c.index_gate_proj(x),c.index_position_bias,c.index_kv_norm,m.rope)
-        self.hca.append(m.hca_kv(x),m.hca_gate(x),m.hca_bias,m.hca_norm,m.rope)
-        assert self.csa.count==self.index.count==(self.pos+t)//z.csa_compress_rate
-        assert self.hca.count==(self.pos+t)//z.hca_compress_rate
-        ik=self.index.values(); hca=self.hca.values()
-        # Top-k is applied to compressed history only, never to raw SWA or HCA.
-        if self.index.count>z.index_topk:
+        if self.csa is not None:
+            self.csa.append(c.compressor_kv_proj(x),c.compressor_gate_proj(x),c.compressor_position_bias,c.compressor_kv_norm,m.rope)
+            self.index.append(c.index_kv_proj(x),c.index_gate_proj(x),c.index_position_bias,c.index_kv_norm,m.rope)
+            assert self.csa.count==self.index.count==(self.pos+t)//z.csa_compress_rate
+        if self.hca is not None:
+            self.hca.append(c.compressor_kv_proj(x),c.compressor_gate_proj(x),c.compressor_position_bias,c.compressor_kv_norm,m.rope)
+            assert self.hca.count==(self.pos+t)//z.hca_compress_rate
+        hca=self.hca.values() if self.hca is not None else local[:,:0]
+        if self.csa is None:
+            selected=local[:,None,:0].expand(b,t,0,z.head_dim)
+            valid=torch.zeros((b,t,0),device=x.device,dtype=torch.bool)
+        elif self.index.count>z.index_topk:
+            ik=self.index.values()
             iq=m.rope(c.index_q_proj(qr).reshape(b,t,z.index_n_heads,z.index_head_dim),p)
             iw=c.index_weight_proj(x).float()*z.index_n_heads**-0.5
             scores=F.relu(fp32_einsum('bqhd,bkd->bqhk',iq,ik))*z.index_head_dim**-0.5
             allowed=torch.arange(self.index.count,device=x.device)[None,:]<(p[:,None]+1)//z.csa_compress_rate
-            # Truly exclude future groups (finite training sentinel could win for extreme scores).
             scores=(scores*iw.unsqueeze(-1)).sum(2).masked_fill(~allowed[None],-torch.inf)
             top=stable_topk(scores,z.index_topk)
             valid=top<(p[None,:,None]+1)//z.csa_compress_rate
             selected=self.csa.values()[torch.arange(b,device=x.device)[:,None,None],top]
         else:
-            # When every summary fits, ranking cannot change membership. Avoid index scoring entirely.
             selected=self.csa.values()[:,None].expand(b,t,-1,-1)
             valid=(torch.arange(self.csa.count,device=x.device)[None,None,:]<(p[None,:,None]+1)//z.csa_compress_rate)
         lm=None if decode else ((keypos[None,:]<=p[:,None])&(keypos[None,:]>p[:,None]-self.window))[None,:,None,:]
-        hm=torch.arange(self.hca.count,device=x.device)[None,:]<(p[:,None]+1)//z.hca_compress_rate
+        hm=torch.arange(hca.shape[1],device=x.device)[None,:]<(p[:,None]+1)//z.hca_compress_rate
         y=fused_attention_values(q,keys,selected,hca,lm,valid[:,:,None,:],hm[None,:,None,:],c.sinks,c.scale)
         y=c.output(m.rope(y,p,inverse=True).reshape(b*t,z.num_attention_heads,z.head_dim)).reshape(b,t,-1)
         if not decode: self.local.index_copy_(1,p%self.window,local)
@@ -382,20 +393,27 @@ class AttentionCache:
         if z.normalize_query_output: q=c.q_b_norm(q)
         q=m.rope(q,p); local=m.rope(c.kv_norm(c.kv_proj(x)),p)
         self.local.index_copy_(1,p%self.window,local)
-        self.csa.static_append(c.compressor_kv_proj(x),c.compressor_gate_proj(x),c.compressor_position_bias,c.compressor_kv_norm,m.rope,p,emit_csa)
-        self.index.static_append(c.index_kv_proj(x),c.index_gate_proj(x),c.index_position_bias,c.index_kv_norm,m.rope,p,emit_csa)
-        self.hca.static_append(m.hca_kv(x),m.hca_gate(x),m.hca_bias,m.hca_norm,m.rope,p,emit_hca)
-        keys=self.local; ik=self.index.pool; hca=self.hca.pool
-        allowed=torch.arange(ik.shape[1],device=x.device)<(p+1)//z.csa_compress_rate
-        if ik.shape[1]>z.index_topk:
-            iq=m.rope(c.index_q_proj(qr).reshape(1,1,z.index_n_heads,z.index_head_dim),p)
-            iw=c.index_weight_proj(x).float()*z.index_n_heads**-0.5
-            scores=(F.relu(fp32_einsum('bqhd,bkd->bqhk',iq,ik))*z.index_head_dim**-0.5*iw.unsqueeze(-1)).sum(2)
-            top=stable_topk(scores.masked_fill(~allowed,-torch.inf),z.index_topk)
-            selected=self.csa.pool[:,top.reshape(-1)].unsqueeze(1)
-            valid=top<(p+1)//z.csa_compress_rate
+        if self.csa is not None:
+            self.csa.static_append(c.compressor_kv_proj(x),c.compressor_gate_proj(x),c.compressor_position_bias,c.compressor_kv_norm,m.rope,p,emit_csa)
+            self.index.static_append(c.index_kv_proj(x),c.index_gate_proj(x),c.index_position_bias,c.index_kv_norm,m.rope,p,emit_csa)
+        if self.hca is not None:
+            self.hca.static_append(c.compressor_kv_proj(x),c.compressor_gate_proj(x),c.compressor_position_bias,c.compressor_kv_norm,m.rope,p,emit_hca)
+        keys=self.local; hca=self.hca.pool if self.hca is not None else local[:,:0]
+        if self.csa is None:
+            selected=local[:,None,:0]
+            valid=torch.zeros((1,1,0),device=x.device,dtype=torch.bool)
         else:
-            selected=self.csa.pool[:,None]; valid=allowed[None,None]
+            ik=self.index.pool
+            allowed=torch.arange(ik.shape[1],device=x.device)<(p+1)//z.csa_compress_rate
+            if ik.shape[1]>z.index_topk:
+                iq=m.rope(c.index_q_proj(qr).reshape(1,1,z.index_n_heads,z.index_head_dim),p)
+                iw=c.index_weight_proj(x).float()*z.index_n_heads**-0.5
+                scores=(F.relu(fp32_einsum('bqhd,bkd->bqhk',iq,ik))*z.index_head_dim**-0.5*iw.unsqueeze(-1)).sum(2)
+                top=stable_topk(scores.masked_fill(~allowed,-torch.inf),z.index_topk)
+                selected=self.csa.pool[:,top.reshape(-1)].unsqueeze(1)
+                valid=top<(p+1)//z.csa_compress_rate
+            else:
+                selected=self.csa.pool[:,None]; valid=allowed[None,None]
         lm=torch.arange(self.window,device=x.device)<(p+1).clamp(max=self.window)
         hm=torch.arange(hca.shape[1],device=x.device)<(p+1)//z.hca_compress_rate
         y=fused_attention_values(q,keys,selected,hca,lm,valid[:,:,None,:],hm,c.sinks,c.scale)
@@ -404,8 +422,7 @@ class AttentionCache:
     def decode(self,m,x,compiled=None):
         if self.pos>=self.capacity: raise ValueError('attention capacity exceeded')
         p=torch.tensor([self.pos],device=x.device,dtype=torch.long)
-        r,h=self.csa.rate,self.hca.rate
-        ec,eh=(self.pos+1)%r==0,(self.pos+1)%h==0
+        ec,eh=self.emits()
         fn=compiled if compiled is not None else self.static_decode
         y=fn(m,x,p,ec,eh)
         self.advance()
@@ -413,12 +430,12 @@ class AttentionCache:
 
     def advance(self):
         self.pos+=1
-        for comp in (self.csa,self.index,self.hca):
+        for _,comp in self.compressors():
             comp.count,comp.tail=divmod(self.pos,comp.rate)
 
     def bytes(self):
         tensors=[self.local]
-        for comp in (self.csa,self.index,self.hca):
+        for _,comp in self.compressors():
             tensors += [v for v in vars(comp).values() if torch.is_tensor(v)]
         return sum(v.numel()*v.element_size() for v in tensors)
 
@@ -429,7 +446,11 @@ def cache_budget(model, capacity, dtype, attention_layers):
         if b.i in attention_layers:
             z = b.mixer.core.config
             total += z.sliding_window*z.head_dim*size
-            for rate,dim,overlap in ((z.csa_compress_rate,z.head_dim,True),(z.csa_compress_rate,z.index_head_dim,True),(z.hca_compress_rate,z.head_dim,False)):
+            mode=b.mixer.mode
+            geometry=[]
+            if mode!='hca': geometry.extend(((z.csa_compress_rate,z.head_dim,True),(z.csa_compress_rate,z.index_head_dim,True)))
+            if mode!='csa': geometry.append((z.hca_compress_rate,z.head_dim,False))
+            for rate,dim,overlap in geometry:
                 total += capacity//rate*dim*size + rate*dim*(2 if overlap else 1)*(size+4)
                 if overlap: total += rate*dim*(size+4)
         else:
@@ -499,7 +520,7 @@ class IQSession:
             if b.i in self.attention_layers:
                 if alloc_capacity>b.mixer.core.config.max_position_embeddings: raise ValueError('capacity exceeds architecture')
                 self.states[b.i]=AttentionCache(b.mixer,alloc_capacity,device,dtype)
-                if static_decode and alloc_capacity<max(self.states[b.i].csa.rate,self.states[b.i].hca.rate): raise ValueError("static cache requires at least one slot per compressor")
+                if static_decode and alloc_capacity<max(comp.rate for _,comp in self.states[b.i].compressors()): raise ValueError("static cache requires at least one slot per compressor")
             else:
                 self.states[b.i]=state_type.create(1,b.mixer.config,device=device,kv_dtype=dtype)
                 if not packed:
@@ -543,7 +564,7 @@ class IQSession:
                         continue
                     if b.i in self.attention_layers and self.static_decode and self.pos and self.attention_decode is not None:
                         p=torch.tensor([state.pos],device=self.device,dtype=torch.long)
-                        ec,eh=(state.pos+1)%state.csa.rate==0,(state.pos+1)%state.hca.rate==0
+                        ec,eh=state.emits()
                         if state.pos!=self.pos or state.pos>=state.capacity: raise RuntimeError('attention position contract violated')
                         with precision_scope(self.device,self.attention_precision):
                             x=self.attention_decode(b,x,state,p,ec,eh,self.dtype)

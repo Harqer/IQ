@@ -17,7 +17,7 @@ class PrefillTests(unittest.TestCase):
         torch.manual_seed(42)
         blocks=[]
         for i in (4,8):
-            att=nn.Module(); att.i=i; att.mixer=mixer(2)
+            att=nn.Module(); att.i=i; att.mixer=mixer(2,'csa' if i==4 else 'hca')
             for name,value in [('norm_weight',torch.ones(8)),('norm2_weight',torch.ones(8)),('mlp_fc1_weight',torch.randn(16,8)*.1),('mlp_fc2_weight',torch.randn(8,8)*.1)]:
                 att.register_buffer(name,value)
             blocks.append(att)
