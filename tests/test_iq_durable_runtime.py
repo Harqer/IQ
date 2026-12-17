@@ -9,7 +9,7 @@ import torch
 from iq_runtime.cache import AttentionCache, fixed_ssd_chunk
 from iq_runtime.persistence import evidence_archive
 from iq_runtime.profiling import TraceLoss, warm_decode_index
-from iq_durable_fixture import mixer, ctx
+from tests.iq_durable_fixture import mixer, ctx
 
 
 class PermanentRuntimeTests(unittest.TestCase):

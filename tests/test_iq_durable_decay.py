@@ -1,7 +1,7 @@
 """Independent FP64 oracle for the canonical MIMO SSD decay arithmetic."""
 import unittest
 import torch
-from iq_durable_fixture import ctx
+from tests.iq_durable_fixture import ctx
 from iq_runtime.cache import fixed_ssd_chunk
 
 

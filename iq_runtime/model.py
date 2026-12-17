@@ -269,7 +269,7 @@ class AttentionMixer(nn.Module):
         return c.output(y).reshape(b,t,-1),aux
 
 def build_model(state,device,dtype,*,target,token,artifact_path):
-    from iq_model.attention.compressed import CompressedContextConfig,CompressedSparseContextAttention
+    from iq_model.attention.compressed import CompressedContextConfig
     from iq_model.state.mamba3_cpu import CPUConfig,Mamba3CPU,CPUMamba3State
     from iq_runtime import quantized_cpu as qcpu
     packed=target=='cpu_int8'

@@ -8,7 +8,7 @@ from unittest.mock import Mock
 import torch
 from torch import nn
 from iq_runtime.cache import IQSession
-from iq_durable_fixture import mixer
+from tests.iq_durable_fixture import mixer
 
 
 class PrefillTests(unittest.TestCase):

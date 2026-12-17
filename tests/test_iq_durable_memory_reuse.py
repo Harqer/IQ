@@ -2,11 +2,11 @@
 import unittest
 from unittest.mock import patch
 import torch
-from iq_durable_fixture import ctx
+from tests.iq_durable_fixture import ctx
 from iq_runtime.backend import compile_inference_graph, precision_probe
 from iq_runtime.cache import fused_attention_values
 from iq_runtime.config import Settings
-import test_iq_durable_decay as decay
+from tests import test_iq_durable_decay as decay
 
 
 class MemoryReuseTests(unittest.TestCase):
