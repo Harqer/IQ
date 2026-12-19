@@ -75,3 +75,31 @@ the new weights. The 4096-token curriculum does not prove million-token quality.
 ## Acceptance status
 
 The source migration and synthetic CPU regression tests do not establish physical TPU parity. The original full-model cached decode failure and native TPU tracer event overflow remain open pending real-device evidence. This branch must not be deployed as hardware-qualified until those gates pass. The alternating schema-11 architecture intentionally changes the attention mathematics, checkpoint format and retrieval target. Existing numerical tolerances are retained.
+
+### Legacy document-count cursor compatibility
+
+Some schema-10 donors carry `stream: null`, `docs_read` and a buffered token
+list rather than a serialized iterable state. The historical continuation
+trainer applies the original pinned dataset revision, shuffle seed/buffer,
+initial skip and then the consumed-document skip, in that order. The
+schema-11 runtime preserves that cursor representation and increments the
+document count only when a new source document is consumed. It does not
+invent an iterator state or reset the buffered tokens. If the donor did not
+record the datasets version, admission requires exact batch and cursor replay
+against checksummed source-cache rows including a document transition.
+A bounded preceding cache chain can be replayed to the checkpoint when future
+cache rows are unavailable. A failed proof blocks training and publication.
+The verified runtime version is recorded on the new lineage, not retroactively
+assigned to the donor.
+
+Run the offline cursor regression tests before physical-device training:
+
+```sh
+PYTHONDONTWRITEBYTECODE=1 python -m unittest discover -s tests -p test_iq_dataset_cursor.py
+PYTHONDONTWRITEBYTECODE=1 python -m unittest discover -s tests -p test_iq_dataset_cursor_integration.py
+```
+
+The integration test uses local synthetic documents through the real
+Hugging Face IterableDataset and PyTorch cache/row implementation; no Hub
+downloads or accelerator are needed. The real donor replay still runs in
+`resume_training` before the optimizer can update.
