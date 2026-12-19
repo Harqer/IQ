@@ -5,11 +5,18 @@ from unittest.mock import patch
 
 from datasets import IterableDataset
 from iq_runtime import training
+from iq_runtime.dataset_cursor import CursorStream
 
 
 def documents():
     for i in range(1600):
-        yield {'text': (f'document {i} ' * 160)}
+        yield {'text': (f'document {i} ' * 60)}
+
+
+def sharded_documents(shards):
+    for shard in shards:
+        for i in range(200):
+            yield {'text': f'shard {shard} document {i}'}
 
 
 class Tokenizer:
@@ -26,6 +33,25 @@ class Tokenizer:
 
 
 class DataIntegrationTests(unittest.TestCase):
+    def test_hf_5_multishard_policy_reproduces_historical_default(self):
+        import datasets
+        if int(datasets.__version__.split('.')[0]) < 5:
+            self.skipTest('Multi-shard shuffle introduced in datasets 5.0')
+        def load(*a, **kw):
+            return IterableDataset.from_generator(sharded_documents, gen_kwargs={'shards': list(range(15))})
+        meta = dict(dataset='fixture', dataset_config='tiny', revision='a'*40,
+                    skip_docs=86, shuffle_seed=43, shuffle_buffer=512)
+        cursor = {'stream':None, 'docs_read':458, 'buffer':[]}
+        reader = CursorStream(load,meta,cursor,256,datasets_version=datasets.__version__)
+        expected = iter(load().shuffle(seed=43,buffer_size=512).skip(86).skip(458))
+        old = iter(load().shuffle(seed=43,buffer_size=512,max_buffer_input_shards=1).skip(86).skip(458))
+        got = [reader.next_document() for _ in range(12)]
+        self.assertEqual(got,[next(expected) for _ in range(12)])
+        self.assertNotEqual(got,[next(old) for _ in range(12)])
+        after = reader.snapshot([])
+        resumed = CursorStream(load,meta,after,256,datasets_version=datasets.__version__)
+        self.assertEqual(resumed.next_document(),reader.next_document())
+
     def test_legacy_cache_backward_proof_and_schema11_restart(self):
         blobs = {}
         meta = dict(dataset='fixture', dataset_config='tiny', revision='a'*40,

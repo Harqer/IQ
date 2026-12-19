@@ -86,11 +86,21 @@ schema-11 runtime preserves that cursor representation and increments the
 document count only when a new source document is consumed. It does not
 invent an iterator state or reset the buffered tokens. If the donor did not
 record the datasets version, admission requires exact batch and cursor replay
-against checksummed source-cache rows including a document transition.
+against checksummed source-cache rows including at least three consumed
+documents (for count-based cursors).
 A bounded preceding cache chain can be replayed to the checkpoint when future
 cache rows are unavailable. A failed proof blocks training and publication.
 The verified runtime version is recorded on the new lineage, not retroactively
 assigned to the donor.
+
+The December 9 producer traceback matches the datasets 5.x parquet loader.
+Datasets 5.0 introduced ten-shard shuffle input and 5.1 changed the
+interleaving implementation again. The 4.8.5 candidate produced the wrong
+document at donor row 1058; 5.2.0 also failed the public-document fingerprint.
+The pinned 5.0.1 candidate reproduced the expected 652-token FineWeb-Edu
+document and all 20 diagnostic prefix IDs at the exact saved skip position.
+The original package version was not recorded, so the full private,
+checksummed cache replay remains mandatory before training.
 
 Run the offline cursor regression tests before physical-device training:
 
@@ -102,4 +112,6 @@ PYTHONDONTWRITEBYTECODE=1 python -m unittest discover -s tests -p test_iq_datase
 The integration test uses local synthetic documents through the real
 Hugging Face IterableDataset and PyTorch cache/row implementation; no Hub
 downloads or accelerator are needed. The real donor replay still runs in
-`resume_training` before the optimizer can update.
+`checkpoint_recovery` before the accelerator model is built.
+The real-document fingerprint can be checked independently with
+`IQ_RUN_LIVE_DATASET_TEST=1 python -m unittest discover -s tests -p test_iq_dataset_cursor_live.py`.

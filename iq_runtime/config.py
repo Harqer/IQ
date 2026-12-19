@@ -19,7 +19,9 @@ ATTENTION_MODES = {**dict.fromkeys(CSA_LAYERS,'csa'),**dict.fromkeys(HCA_LAYERS,
 LEGACY_ROOT_SHA = '314adbadaa8133b22ee19be8d20bf745895e241d1cf271dbd362cb8ef5817712'
 MIN_STEP = 1053
 KNOWN_MANIFEST_SHA = '6745850f7d44d5f754ec049fb30e8ce3287ea8bf869fda868d5f43dfdb98e570'
-DATASETS_PIN = '4.8.5'  # candidate; legacy version not recorded
+# Verified against the donor's row-1058 new-document fingerprint.
+# Datasets 4.x and 5.1+ use different streaming shuffle algorithms.
+DATASETS_PIN = '5.0.1'
 MEMORY_RESERVE_BYTES = 2*1024**3
 TPU_ALLOW_EXCESS_PRECISION = False
 TPU_PINS = {'torch':'2.13.0','torch_tpu':'0.2.0','libtpu':'0.0.50'}

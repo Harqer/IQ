@@ -7,6 +7,10 @@ replaced with an invented serialized state or an unshuffled stream.
 import copy
 
 
+class CursorReplayMismatch(RuntimeError):
+    """A verified cache differs from the candidate dataset implementation."""
+
+
 def cursor_kind(cursor, vocab):
     if not isinstance(cursor, dict) or 'stream' not in cursor:
         raise RuntimeError('Missing dataset cursor')
@@ -25,7 +29,7 @@ def cursor_kind(cursor, vocab):
 
 
 class CursorStream:
-    def __init__(self, loader, meta, cursor, vocab):
+    def __init__(self, loader, meta, cursor, vocab, *, datasets_version=None):
         self.kind = cursor_kind(cursor, vocab)
         self.vocab = vocab
         if type(meta.get('skip_docs')) is not int or meta['skip_docs'] < 0:
@@ -40,8 +44,12 @@ class CursorStream:
                 if (type(meta['shuffle_seed']) is not int or
                         type(meta['shuffle_buffer']) is not int or meta['shuffle_buffer'] <= 0):
                     raise RuntimeError('Invalid legacy shuffle identity')
-                self.origin = self.origin.shuffle(seed=meta['shuffle_seed'],
-                                                  buffer_size=meta['shuffle_buffer'])
+                shuffle = dict(seed=meta['shuffle_seed'], buffer_size=meta['shuffle_buffer'])
+                # Datasets 5.0 changed the default from one to ten input shards.
+                # Make that policy explicit; older recorded versions keep their API.
+                if datasets_version is not None and int(datasets_version.split('.')[0]) >= 5:
+                    shuffle['max_buffer_input_shards'] = 10
+                self.origin = self.origin.shuffle(**shuffle)
         self.origin = self.origin.skip(meta['skip_docs'])
         self.restore(cursor)
 
@@ -73,7 +81,7 @@ class CursorStream:
         return before['stream'] != after['stream']
 
 
-def prove_cursor(anchor, step, *, forward, backward, restore, replay, advanced, equal, limit=64):
+def prove_cursor(anchor, step, *, forward, backward, restore, replay, advanced, equal, limit=64, minimum_documents=1):
     """Prove a real document/iterator transition against immutable cached rows.
 
     Prefer an anchored forward replay. If the checkpoint has no sufficient
@@ -82,6 +90,13 @@ def prove_cursor(anchor, step, *, forward, backward, restore, replay, advanced, 
     The caller verifies cache hashes, metadata, row shapes, and batch equality.
     """
     anchor = copy.deepcopy(anchor)
+    if type(minimum_documents) is not int or minimum_documents < 1:
+        raise ValueError("minimum_documents must be positive")
+
+    def sufficient(before, after):
+        if before.get("stream") is None and "docs_read" in before:
+            return after["docs_read"] - before["docs_read"] >= minimum_documents
+        return advanced(before, after)
 
     def run(rows, cursor, pos):
         start = copy.deepcopy(cursor)
@@ -91,7 +106,7 @@ def prove_cursor(anchor, step, *, forward, backward, restore, replay, advanced, 
                 raise RuntimeError('Legacy dataset cursor chain differs')
             cursor = replay(row)
             if not equal(cursor, row['after']):
-                raise RuntimeError('Legacy dataset cursor replay differs; no training writes')
+                raise CursorReplayMismatch(f'Legacy dataset cursor replay differs at row {pos}; no training writes')
             pos += 1
         return cursor, pos, advanced(start, cursor)
 
@@ -104,7 +119,7 @@ def prove_cursor(anchor, step, *, forward, backward, restore, replay, advanced, 
             subset = rows[:limit - checked]
             cursor, pos, changed = run(subset, cursor, pos)
             checked += len(subset)
-            if changed:
+            if sufficient(anchor, cursor):
                 return {'rows': checked, 'direction': 'forward'}
 
         # An actual checkpoint may be the final committed row of its cache.
@@ -119,9 +134,9 @@ def prove_cursor(anchor, step, *, forward, backward, restore, replay, advanced, 
                 raise RuntimeError('Legacy dataset cache does not anchor at checkpoint')
             history = subset + history
             cursor, end = subset[0]['before'], subset[0]['step']
-            if advanced(cursor, anchor):
+            if sufficient(cursor, anchor):
                 final, final_step, changed = run(history, cursor, end)
-                if final_step != step or not equal(final, anchor) or not changed:
+                if final_step != step or not equal(final, anchor) or not changed or not sufficient(cursor, final):
                     raise RuntimeError('Legacy backward replay did not reproduce checkpoint')
                 return {'rows': len(history), 'direction': 'backward'}
         raise RuntimeError('Legacy migration lacks a verified stream transition within cached rows; no training writes')

@@ -8,7 +8,7 @@ from torch.utils.checkpoint import checkpoint as recompute
 from .config import BUCKET,PREFIX,FUSED_PREFIX,SCHEMA,ARCHITECTURE,STAGES,BATCH,TOTAL,TOKEN_TOTAL,context,positions,training_end,MEMORY_RESERVE_BYTES
 from .checkpoint import StorageBudget, select_manifest
 from .backend import precision_scope
-from .dataset_cursor import CursorStream, cursor_kind, prove_cursor
+from .dataset_cursor import CursorStream, CursorReplayMismatch, cursor_kind, prove_cursor
 API=None
 BUDGET=None
 
@@ -105,7 +105,7 @@ class Data:
         if not re.fullmatch('[0-9a-f]{40}',str(self.meta['revision'])): raise RuntimeError('Dataset must be pinned to saved revision')
         if state['schema']!=(10 if legacy else SCHEMA): raise RuntimeError('Dataset checkpoint schema mismatch')
         self.cursor=copy.deepcopy(state['cursor'])
-        self.source=CursorStream(load_dataset,self.meta,self.cursor,len(self.tok))
+        self.source=CursorStream(load_dataset,self.meta,self.cursor,len(self.tok),datasets_version=self.version)
         self.buffer=list(self.cursor['buffer']); self.cache_paths=paths()
     def restore_cursor(self,cursor):
         self.source.restore(cursor)
@@ -188,16 +188,21 @@ class Data:
             event('dataset.version_verified',version=self.version); return
         def replay(expected):
             actual,after=self.row(expected['step'],context(expected['step'])[0])
-            validate_snapshot(expected['batch'],actual)
+            try:
+                validate_snapshot(expected['batch'],actual)
+            except RuntimeError as exc:
+                raise CursorReplayMismatch(f"Exact cached batch differs at row {expected['step']} under datasets {self.version}") from exc
             self.cursor=copy.deepcopy(after)
             return after
         proof=prove_cursor(self.cursor,step,
                            forward=self.cached_rows,
                            backward=lambda end,cursor:self._matching_cached_rows(end,cursor,ending=True),
                            restore=self.restore_cursor,replay=replay,
-                           advanced=self.source.advanced,equal=lambda a,b:canonical(a)==canonical(b))
+                           advanced=self.source.advanced,equal=lambda a,b:canonical(a)==canonical(b),
+                           minimum_documents=3 if self.source.kind=='document_count' else 1)
         event('dataset.legacy_replay_verified',version=self.version,
-              cursor_kind=self.source.kind,stream_advanced=True,**proof)
+              cursor_kind=self.source.kind,stream_advanced=True,
+              minimum_documents=3 if self.source.kind=='document_count' else 1,**proof)
     def block(self,start,end,cursor):
         # Reuse a verified durable block covering this cursor; the producer owns stream state.
         if not 0<=start<end<=TOTAL or end>context(start)[1]: raise RuntimeError('Invalid requested data block range')

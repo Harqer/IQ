@@ -11,8 +11,9 @@ class Stream:
     def __init__(self, values, calls):
         self.values, self.calls, self.index = list(values), calls, 0
 
-    def shuffle(self, *, seed, buffer_size):
-        self.calls.append(('shuffle', seed, buffer_size))
+    def shuffle(self, *, seed, buffer_size, max_buffer_input_shards=None):
+        call=('shuffle', seed, buffer_size)
+        self.calls.append(call if max_buffer_input_shards is None else call+(max_buffer_input_shards,))
         values = self.values[:]
         random.Random(seed).shuffle(values)
         return Stream(values, self.calls)
@@ -58,6 +59,10 @@ class CursorTests(unittest.TestCase):
         restarted = CursorStream(self.load, self.meta, after, 2000)
         self.assertEqual(restarted.next_document(), src.next_document())
         self.assertEqual(donor, self.donor)
+
+    def test_new_version_passes_explicit_shard_policy(self):
+        CursorStream(self.load,self.meta,self.donor,2000,datasets_version='5.2.0')
+        self.assertEqual(self.calls[0],('shuffle',43,512,10))
 
     def test_serialized_cursor_retains_previous_unshuffled_contract(self):
         src = CursorStream(self.load, self.meta, {'stream': {'index': 9}, 'buffer': []}, 2000)
@@ -135,6 +140,16 @@ class CursorTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, 'row mismatch'):
             qualify()
         self.assertEqual(reader.snapshot(anchor['buffer']), anchor)
+
+    def test_minimum_document_evidence_cannot_be_satisfied_by_one_document(self):
+        anchor={'stream':None,'docs_read':458,'buffer':[]}
+        after={'stream':None,'docs_read':459,'buffer':[1]}
+        rows=[{'step':1058,'before':anchor,'after':after}]
+        with self.assertRaisesRegex(RuntimeError,'lacks a verified'):
+            prove_cursor(anchor,1058,forward=lambda pos,c:rows if pos==1058 else None,
+                         backward=lambda *args:None,restore=lambda cursor:None,
+                         replay=lambda row:row['after'],advanced=lambda a,b:b['docs_read']>a['docs_read'],
+                         equal=lambda a,b:a==b,minimum_documents=3)
 
     def test_no_evidence_fails_closed(self):
         for kwargs in ({'future':False,'past':False}, {'buffer_only':True}):

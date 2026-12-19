@@ -10,11 +10,7 @@ if SETTINGS.mode=='train':
         from iq_runtime import training
         from iq_runtime.checkpoint import local_writer_lock
         with local_writer_lock(BASE/'training.lock'):
-            if legacy_cursor_state is not None:
-                legacy=training.Data(tokenizer,legacy_cursor_state,legacy_cursor_state['step'],legacy=True)
-                legacy.qualify_legacy_cursor(legacy_cursor_state,legacy_cursor_state['step'],event)
-                state['datasets_version']=legacy.version
-                del legacy,legacy_cursor_state
+            if legacy_cursor_verified:
                 opt=training.fresh_recalibration_optimizer(model,state,device)
             else:
                 opt=training.restore_optimizer(model,state,device)
