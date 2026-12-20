@@ -180,12 +180,25 @@ def parallel_prefill(mixer, x, state=None, chunk_size=32, *, chunk_fn=None):
 class AttentionMixer(nn.Module):
     def __init__(self,c,mode):
         super().__init__()
-        if mode not in ('csa','hca'): raise ValueError('invalid attention mode')
+        if mode not in ('csa','hca','fused'): raise ValueError('invalid attention mode')
         if c.direct_token_indexer or c.normalize_candidate_nonrotary_only or c.attention_dropout:
             raise ValueError('unsupported IQ attention configuration')
         self.mode=mode
-        cls=CompressedSparseContextAttention if mode=='csa' else HeavilyCompressedContextAttention
+        cls=HeavilyCompressedContextAttention if mode=='hca' else CompressedSparseContextAttention
         self.core=cls(c)
+        if mode=='fused':
+            # Exact schema-10 parameter names and geometry; no migration or
+            # initialization survives strict checkpoint loading.
+            self.hca_bias=nn.Parameter(torch.zeros(c.hca_compress_rate,c.head_dim))
+            self.hca_kv=nn.Linear(c.hidden_size,c.head_dim,bias=False)
+            self.hca_gate=nn.Linear(c.hidden_size,c.head_dim,bias=False)
+            self.hca_norm=copy.deepcopy(self.core.kv_norm)
+    def hca_parameters(self):
+        if self.mode=='fused': return self.hca_kv,self.hca_gate,self.hca_bias,self.hca_norm
+        if self.mode=='hca':
+            c=self.core
+            return c.compressor_kv_proj,c.compressor_gate_proj,c.compressor_position_bias,c.compressor_kv_norm
+        raise ValueError('Layer has no HCA compressor')
     def rope(self,x,pos,inverse=False):
         r=self.core.config.partial_rotary_dim
         freq=pos.float()[:,None]*self.core.rotary.inv_freq.float()[None,:]
@@ -221,9 +234,10 @@ class AttentionMixer(nn.Module):
         if z.normalize_query_output:q=c.q_b_norm(q)
         q=self.rope(q,pos); local=self.rope(c.kv_norm(c.kv_proj(x)),pos)
         assert not z.direct_token_indexer and not z.normalize_candidate_nonrotary_only
+        if self.mode=='fused' and self.training: raise RuntimeError('Schema-10 fused attention is inference-only')
         csa=local[:,:0]; hca=local[:,:0]
         aux=x.new_zeros(b,dtype=torch.float32)
-        if self.mode=='csa':
+        if self.mode!='hca':
             csa=self.overlap_memory(x,c.compressor_kv_proj,c.compressor_gate_proj,c.compressor_position_bias,c.compressor_kv_norm,z.head_dim,r,pos,cache.csa if cache is not None else None)
             ik=self.overlap_memory(x,c.index_kv_proj,c.index_gate_proj,c.index_position_bias,c.index_kv_norm,z.index_head_dim,r,pos,cache.index if cache is not None else None)
             iq=self.rope(c.index_q_proj(qr).reshape(b,t,z.index_n_heads,z.index_head_dim),pos)
@@ -239,22 +253,23 @@ class AttentionMixer(nn.Module):
                 # Non-retrieval rows must have a finite loss even when the query has no completed group.
                 scores=torch.where(retrieval[:,None].bool(),scores,torch.zeros_like(scores))
                 aux=F.cross_entropy(scores,target,reduction='none')*retrieval
-        else:
+        if self.mode!='csa':
+            kv,gate,bias,norm=self.hca_parameters()
             hx=x[:,:t//h*h]
-            hk=c.compressor_kv_proj(hx).reshape(b,t//h,h,z.head_dim)
-            hg=c.compressor_gate_proj(hx).reshape_as(hk).float()+c.compressor_position_bias.float()
-            hca=self.rope(c.compressor_kv_norm((hk*hg.softmax(2).to(hk.dtype)).sum(2)),pos[::h][:t//h])
+            hk=kv(hx).reshape(b,t//h,h,z.head_dim)
+            hg=gate(hx).reshape_as(hk).float()+bias.float()
+            hca=self.rope(norm((hk*hg.softmax(2).to(hk.dtype)).sum(2)),pos[::h][:t//h])
         if cache is not None:
             keep=min(t,cache.window)
             cache.local.index_copy_(1,pos[-keep:]%cache.window,local[:,-keep:])
-            if self.mode=='hca':
+            if self.mode!='csa':
                 tail=x[:,t//h*h:]
-                cache.hca.seed(hca,c.compressor_kv_proj(tail) if tail.shape[1] else None,c.compressor_gate_proj(tail) if tail.shape[1] else None)
+                cache.hca.seed(hca,kv(tail) if tail.shape[1] else None,gate(tail) if tail.shape[1] else None)
         hpos=torch.arange(hca.shape[1],device=x.device)
         out=[]
         for start in range(0,t,128):
             end=min(t,start+128); p=pos[start:end]; qc=q[:,start:end]
-            if self.mode=='csa' and csa.shape[1]:
+            if self.mode!='hca' and csa.shape[1]:
                 scores=index(iq[:,start:end],iw[:,start:end],p[None,:,None])
                 k=min(z.index_topk,csa.shape[1]); top=stable_topk(scores,k)
                 valid=top<(p[None,:,None]+1)//r; selected=csa[batch[:,None,None],top]
@@ -268,21 +283,33 @@ class AttentionMixer(nn.Module):
         y=self.rope(torch.cat(out,1),pos,inverse=True).reshape(b*t,z.num_attention_heads,z.head_dim)
         return c.output(y).reshape(b,t,-1),aux
 
-def build_model(state,device,dtype,*,target,token,artifact_path):
+def checkpoint_attention_modes(state,*,mode):
+    cfg=state['config']
+    if state.get('schema')==10 and mode=='inference':
+        if cfg.get('architecture')==ARCHITECTURE or ('attention_modes' in cfg and cfg['attention_modes']!={str(i):'fused' for i in LAYERS}):
+            raise RuntimeError('Unexpected schema-10 architecture metadata')
+        return dict.fromkeys(LAYERS,'fused')
+    if state.get('schema')!=SCHEMA or cfg.get('architecture')!=ARCHITECTURE or cfg.get('attention_modes')!={str(i):kind for i,kind in ATTENTION_MODES.items()}:
+        raise RuntimeError('Alternating checkpoint required; schema 10 is supported only for explicit fused inference')
+    return ATTENTION_MODES
+
+
+def build_model(state,device,dtype,*,target,token,artifact_path,mode='train'):
     from iq_model.attention.compressed import CompressedContextConfig
     from iq_model.state.mamba3_cpu import CPUConfig,Mamba3CPU,CPUMamba3State
     from iq_runtime import quantized_cpu as qcpu
     packed=target=='cpu_int8'
     if packed: qcpu.configure_engine()
     cfg=state['config']; att=attention_states(state)
-    if state.get('schema')!=SCHEMA or cfg.get('architecture')!=ARCHITECTURE or cfg.get('attention_modes')!={str(i):mode for i,mode in ATTENTION_MODES.items()}: raise RuntimeError('Alternating checkpoint required; migrate schema 10 before construction')
+    modes=checkpoint_attention_modes(state,mode=mode)
+    aux_layers=len(LAYERS) if state['schema']==10 else len(CSA_LAYERS)
     foundation=cfg['foundation']; foundation_rev=cfg['foundation_revision']
     if not all(re.fullmatch(r'[0-9a-f]{40}',str(cfg[k])) for k in ('foundation_revision','tokenizer_revision')): raise RuntimeError('Foundation/tokenizer revisions must be immutable Git commits')
     tokenizer=AutoTokenizer.from_pretrained(cfg['tokenizer'],revision=cfg['tokenizer_revision'],token=token,trust_remote_code=False)
     base_path=hf_hub_download(foundation,'pytorch_model.bin',revision=foundation_rev,token=token)
     config_path=Path(hf_hub_download(foundation,'config.json',revision=foundation_rev,token=token))
     fcfg=json.loads(config_path.read_text())
-    MODEL_ARTIFACTS={'foundation':foundation,'foundation_revision':foundation_rev,'foundation_weights_sha256':path_sha(base_path),'foundation_config_sha256':path_sha(config_path),'tokenizer':cfg['tokenizer'],'tokenizer_revision':cfg['tokenizer_revision'],'tokenizer_vocab_sha256':hashlib.sha256(json.dumps(tokenizer.get_vocab(),sort_keys=True).encode()).hexdigest()}
+    MODEL_ARTIFACTS={'checkpoint_schema':state['schema'],'attention_modes':{str(i):kind for i,kind in modes.items()},'foundation':foundation,'foundation_revision':foundation_rev,'foundation_weights_sha256':path_sha(base_path),'foundation_config_sha256':path_sha(config_path),'tokenizer':cfg['tokenizer'],'tokenizer_revision':cfg['tokenizer_revision'],'tokenizer_vocab_sha256':hashlib.sha256(json.dumps(tokenizer.get_vocab(),sort_keys=True).encode()).hexdigest()}
     tmp=artifact_path.with_suffix('.tmp'); tmp.write_text(json.dumps(MODEL_ARTIFACTS,indent=2)); tmp.replace(artifact_path)
     assert fcfg['n_layer']==24 and fcfg['d_model']==2048 and fcfg['vocab_size']==128256
     base=torch.load(base_path,map_location='cpu',weights_only=True,mmap=True)
@@ -299,7 +326,7 @@ def build_model(state,device,dtype,*,target,token,artifact_path):
             if i in LAYERS:
                 a=acfg[i]; assert isinstance(a,dict)
                 if a.get('csa_compress_rate',4)!=4 or a.get('hca_compress_rate',128)!=128: raise RuntimeError('Incorrect compression rates')
-                self.mixer=AttentionMixer(CompressedContextConfig(**a),ATTENTION_MODES[i]); self.mixer.load_state_dict(att[i],strict=True); self.mixer.to(device=device,dtype=torch.float32)
+                self.mixer=AttentionMixer(CompressedContextConfig(**a),modes[i]); self.mixer.load_state_dict(att[i],strict=True); self.mixer.to(device=device,dtype=torch.float32)
             else:
                 s=fcfg['ssm_cfg']; self.mixer=Mamba3CPU(CPUConfig(d_model=fcfg['d_model'],num_layers=24,d_state=s['d_state'],headdim=s['headdim'],mimo_rank=s['mimo_rank'],expand=s['expand'],rope_fraction=s['rope_fraction'],chunk_size=8,outproj_norm=s['is_outproj_norm']),layer_idx=i-1,dtype=dtype,device='cpu')
                 self.mixer.core.load_state_dict({k[len(p+'mixer.'):]:v for k,v in base.items() if k.startswith(p+'mixer.')},strict=True)
@@ -335,12 +362,15 @@ def build_model(state,device,dtype,*,target,token,artifact_path):
             x=F.embedding(ids,self.embedding).float(); aux=x.new_zeros(ids.shape[0])
             for block in self.blocks:
                 x,a=(recompute(block,x,query,target,retrieval,use_reentrant=False) if self.training else block(x,query,target,retrieval)); aux=aux+a.float()
-            return rms_norm_fp32(x.to(dtype),self.final_norm,eps=1e-5),aux/len(CSA_LAYERS)
+            return rms_norm_fp32(x.to(dtype),self.final_norm,eps=1e-5),aux/aux_layers
         def attention(self):
             from .training import cpu
             return {str(i):cpu(self.blocks[i-1].mixer.state_dict()) for i in LAYERS}
     model=Model(base)
-    if any(model.blocks[i-1].mixer.mode!=kind for i,kind in ATTENTION_MODES.items()): raise RuntimeError('Wrong attention schedule')
+    if any(model.blocks[i-1].mixer.mode!=kind for i,kind in modes.items()): raise RuntimeError('Wrong attention schedule')
+    if state['schema']==10 and sum(p.numel() for p in model.parameters() if p.requires_grad)!=48_973_920:
+        raise RuntimeError('Fused parameter count differs from schema-10 model')
+    if mode=='inference': model.eval().requires_grad_(False)
     del base
     # Compile tensor contractions, not a giant unrolled sequence/optimizer graph.
     return model,tokenizer,cfg,MODEL_ARTIFACTS
@@ -358,7 +388,12 @@ def original_attention_forward(self,x,query,target,retrieval):
         q=c._rope(q,pos)
         local=c._rope(c.kv_norm(c.kv_proj(row)).unsqueeze(1),pos).squeeze(1)
         memory=c._compress_main(row,pos)
-        if self.mode=='csa':
+        if self.mode=='fused':
+            h=z.hca_compress_rate; n=row.shape[0]//h
+            hx=row[:n*h]; hk=self.hca_kv(hx).reshape(n,h,z.head_dim)
+            hg=self.hca_gate(hx).reshape_as(hk).float()+self.hca_bias.float()
+            hca=c._rope(self.hca_norm((hk*hg.softmax(1).to(hk.dtype)).sum(1)).unsqueeze(1),pos[::h][:n]).squeeze(1)
+        if self.mode!='hca':
             ik=c._index_keys(row,pos)
             iq=c._rope(c.index_q_proj(qr).reshape(row.shape[0],z.index_n_heads,z.index_head_dim),pos)
             iw=c.index_weight_proj(row).float()*z.index_n_heads**-0.5
@@ -368,7 +403,7 @@ def original_attention_forward(self,x,query,target,retrieval):
             local_bank=local[lo:end].unsqueeze(0).expand(count,-1,-1)
             local_valid=(pos[lo:end][None,:]<=p[:,None])&(pos[lo:end][None,:]>p[:,None]-z.sliding_window)
             with torch.autocast(device_type=x.device.type,enabled=False):
-                if self.mode=='csa':
+                if self.mode!='hca':
                     valid=torch.arange(memory.shape[0],device=x.device)[None,:]<(p[:,None]+1)//z.csa_compress_rate
                     score=(torch.einsum('qhd,kd->qhk',iq[start:end].float(),ik.float()).relu()*z.index_head_dim**-0.5*iw[start:end,:,None]).sum(1)
                     order=score.masked_fill(~valid,-torch.inf).argsort(dim=-1,descending=True,stable=True)[:,:min(z.index_topk,memory.shape[0])]
@@ -376,8 +411,12 @@ def original_attention_forward(self,x,query,target,retrieval):
                 else:
                     long_bank=memory.unsqueeze(0).expand(count,-1,-1)
                     long_valid=torch.arange(memory.shape[0],device=x.device)[None,:]<(p[:,None]+1)//z.hca_compress_rate
-                bank=torch.cat((local_bank,long_bank),1).float()
-                valid=torch.cat((local_valid,long_valid),1)
+                banks=(local_bank,long_bank); masks=(local_valid,long_valid)
+                if self.mode=='fused':
+                    banks+= (hca.unsqueeze(0).expand(count,-1,-1),)
+                    masks+= (torch.arange(hca.shape[0],device=x.device)[None,:]<(p[:,None]+1)//z.hca_compress_rate,)
+                bank=torch.cat(banks,1).float()
+                valid=torch.cat(masks,1)
                 score=torch.einsum('qhd,qkd->qhk',q[start:end].float(),bank)*c.scale
                 score=score.masked_fill(~valid[:,None,:],-torch.inf)
                 sink=c.sinks.float()[None,:,None].expand(count,-1,1)

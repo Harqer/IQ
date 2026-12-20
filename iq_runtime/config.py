@@ -42,13 +42,13 @@ class Settings:
     tpu_ssd_chunk_tokens: int = 8 # match checkpoint trainer SSD geometry by default
     prefill_tile_tokens: int = 64 # projection tile; SSD inner scan stays 8
     full_context_test: bool = True
-    profile_accelerator: bool = True
+    profile_accelerator: bool = False # optional performance capture, not a numerical gate
     compiler_trace: bool = False # opt-in compiler diagnostics, not a runtime requirement
-    persist_inference: bool = True # authenticated writes to separate inference namespace
-    resume_inference: bool = True
+    persist_inference: bool = False # explicit opt-in to authenticated inference writes
+    resume_inference: bool = False
     inference_session: str = "default" # change for a fresh generation of the same prompt
     inference_checkpoint_every_tokens: int = 8
-    persist_compiler_cache: bool = True
+    persist_compiler_cache: bool = False
     compiler_cache_max_mib: int = 512
     evidence_max_mib: int = 512
     reuse_qualification: bool = True
@@ -64,6 +64,7 @@ class Settings:
     datasets_version: str = DATASETS_PIN
     cpu_context_limit: int = 256
     replay_lock: Optional[str] = None
+    inference_checkpoint_schema: int = SCHEMA # explicitly choose 10 (fused) or 11 (alternating)
     def __post_init__(self):
         if not isinstance(self.inference_session,str) or not 0<len(self.inference_session)<=128: raise ValueError("invalid inference session name")
         for name in ("persist_inference","resume_inference","persist_compiler_cache","reuse_qualification","profile_accelerator","compiler_trace","compile_attention","compile_ssd"):
@@ -71,6 +72,9 @@ class Settings:
         for name in ("inference_checkpoint_every_tokens","compiler_cache_max_mib","evidence_max_mib"):
             if type(getattr(self,name)) is not int or getattr(self,name)<=0: raise ValueError(name+" must be positive")
         if self.mode not in ('inference','train'): raise ValueError('mode must be inference or train')
+        if type(self.inference_checkpoint_schema) is not int or self.inference_checkpoint_schema not in (10,SCHEMA): raise ValueError('inference_checkpoint_schema must be 10 or 11')
+        if self.mode=='train' and self.inference_checkpoint_schema!=SCHEMA: raise ValueError('Schema 10 is inference-only on this runtime')
+        if self.resume_inference and not self.persist_inference: raise ValueError('Inference resume requires explicit persistence')
         if self.backend not in ('auto','tpu','cuda','cpu_int8'): raise ValueError('invalid backend')
         if type(self.prefill_tile_tokens) is not int or self.prefill_tile_tokens not in (8,16,32,64,128): raise ValueError('prefill_tile_tokens must be 8, 16, 32, 64 or 128')
         if self.tpu_attention_precision != 'HIGHEST': raise ValueError('TPU inference requires a single HIGHEST precision contract')

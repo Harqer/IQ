@@ -43,6 +43,29 @@ def select_fused_manifest(inventory, read, *, anchor=KNOWN_MANIFEST_SHA, anchor_
     return best, records
 
 
+class BucketReader:
+    """Authenticated read-only checkpoint access; no optimizer or writer setup."""
+    def __init__(self, api): self.api=api
+    def paths(self): return {x.path:x for x in self.api.list_bucket_tree(BUCKET,recursive=True) if x.type=='file'}
+    def read(self,path):
+        with tempfile.TemporaryDirectory() as directory:
+            dest=Path(directory)/'manifest'
+            self.api.download_bucket_files(BUCKET,files=[(path,str(dest))],raise_on_missing_files=True)
+            return dest.read_bytes()
+    def select_inference(self,schema):
+        return select_inference_manifest(self.paths(), self.read, schema)
+
+
+def select_inference_manifest(inventory, read, schema):
+    """No silent architecture fallback, even when a newer lineage exists."""
+    if type(schema) is not int or schema not in (10,SCHEMA): raise ValueError('Unknown inference checkpoint schema')
+    if schema==10: return select_fused_manifest(inventory,read)[0]
+    selected,_=select_manifest(inventory,read)
+    if selected['schema']!=SCHEMA:
+        raise RuntimeError('No committed schema-11 checkpoint. To run the original fused model, explicitly select schema 10.')
+    return selected
+
+
 def select_manifest(inventory,read):
     """Resolve independent alternating lineage, with verified fused ancestry.
     Until its first committed update, the verified fused source is returned for

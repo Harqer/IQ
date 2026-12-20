@@ -42,7 +42,7 @@ class LifecycleTests(unittest.TestCase):
             run=cls.return_value; run.revision='test-revision'
             launcher.main(['--prompt','Test','--max-new-tokens','4'])
             cfg=cls.call_args.args[0]
-            self.assertEqual((cfg.backend,cfg.allow_cpu_int8,cfg.prompt,cfg.max_new_tokens),('tpu',False,'Test',4))
+            self.assertEqual((cfg.backend,cfg.allow_cpu_int8,cfg.prompt,cfg.max_new_tokens),('auto',False,'Test',4))
             self.assertEqual([c[0] for c in run.method_calls],['initialize','qualify','generate'])
             run.reset_mock(); run.qualify.side_effect=RuntimeError('parity failed')
             with self.assertRaisesRegex(RuntimeError,'parity failed'): launcher.main([])

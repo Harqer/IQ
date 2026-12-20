@@ -129,7 +129,10 @@ with stage('dependencies'):
         except importlib.metadata.PackageNotFoundError: return None
     # Pin direct requirements recovered from the IQ source. Resolve transitive packages and capture exact versions.
     install=[sys.executable,'-m','pip','install','huggingface_hub==1.26.1','transformers==5.17.0','hf-xet','safetensors>=0.4.5','numpy>=1.26','sentencepiece','psutil','--report',str(WORK/'inference-install-report.json')]
-    if SETTINGS.mode=='train': install+=['datasets=='+SETTINGS.datasets_version]
+    # Resolve a preinstalled Colab datasets package with the pinned hub without
+    # importing it or requiring it on an inference-only clean environment.
+    if SETTINGS.mode=='train' or installed('datasets') is not None:
+        install+=['datasets=='+SETTINGS.datasets_version]
     if REPLAY_LOCK: install+=['-c',str(REPLAY_LOCK)]
     cmd(install)
     def prepare_and_probe(target):
@@ -182,13 +185,13 @@ with stage('dependencies'):
     # or any checkpoint/model download. Do not allocate an accelerator here.
     import_probe = """
 from iq_runtime import backend, cache, checkpoint, config, model, persistence
-from iq_runtime import profiling, qualification, quantized_cpu, training, cuda_reduction
+from iq_runtime import profiling, qualification, quantized_cpu, cuda_reduction
 from iq_model.state.mamba3_cpu import CPUConfig, Mamba3CPU, CPUMamba3State
 from iq_model.attention.compressed import CompressedContextConfig, CompressedSparseContextAttention
 print('IQ production imports OK', flush=True)
 """
     if SETTINGS.mode == 'train':
-        import_probe += "\nimport datasets\n"
+        import_probe += "\nimport datasets\nfrom iq_runtime import training\n"
     env = os.environ.copy()
     env['PYTHONPATH'] = str(SOURCE_REPO) + os.pathsep + env.get('PYTHONPATH', '')
     cmd([sys.executable, '-B', '-c', import_probe], cwd=SOURCE_REPO, env=env)

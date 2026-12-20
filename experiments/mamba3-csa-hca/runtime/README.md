@@ -1,11 +1,11 @@
 # Durable IQ runtime
 
-This directory is the source-controlled entry point for the durable Colab workflow; the implementation is in the repository root's `iq_runtime` package. The earlier experiment notebook is historical and is not the durable runtime entry point. No embedded model implementation or live method replacement is needed.
+This directory is the source-controlled entry point for the durable Colab workflow; the implementation is in the repository root's `iq_runtime` package. The Colab notebook delegates to this launcher rather than carrying a second model implementation. No embedded model implementation or live method replacement is needed.
 
-Use a clean checkout of the intended commit. For TPU-only Colab execution, run the repository CLI in a fresh process, without importing Torch or initializing TPU in the notebook kernel:
+Use a clean checkout of the intended commit. For Colab execution with TPU preferred and T4 supported, run the repository CLI in a fresh process, without importing Torch or initializing TPU in the notebook kernel:
 
 ```sh
-python -B -u experiments/mamba3-csa-hca/runtime/launcher.py --prompt "The capital of France is" --max-new-tokens 32
+python -B -u experiments/mamba3-csa-hca/runtime/launcher.py --checkpoint-schema 10 --backend auto --prompt "The capital of France is" --max-new-tokens 32
 ```
 
 The CLI initializes, qualifies, and generates in order and exits on failure. The TPU must be free before launching; the CLI does not release another process's device allocation. The `initialized` status indicates model readiness, not numerical qualification. For interactive programmatic execution in a fresh Python process, from the checkout root:
@@ -19,11 +19,28 @@ sys.path.insert(0, str(root))
 sys.path.insert(0, str(root / "experiments/mamba3-csa-hca/runtime"))
 from iq_runtime.config import Settings
 from launcher import IQRun
-run = IQRun(Settings(mode="inference", backend="tpu", allow_cpu_int8=False))
+run = IQRun(Settings(mode="inference", inference_checkpoint_schema=10,
+                     backend="auto", allow_cpu_int8=False))
 run.initialize()
 run.qualify()
 run.generate()
 ```
+
+The inference CLI defaults to schema 11; use `--checkpoint-schema 10` for the
+verified fused checkpoint (step 1053 or a later verified descendant). It never
+loads a training cursor or optimizer into the inference workflow. Schema 10 is
+inference-only; training continues to use the existing explicit migration path.
+Attach either a single TPU v5e-1 or a T4 GPU. `--backend auto` probes the available
+accelerators; a different Colab runtime must be selected manually if none is usable.
+
+Remote inference writes and optional profiler capture are disabled by default.
+Local qualification evidence is still recorded. Opt in to durable writes via
+`--persist-inference`, to resume via `--resume-inference` (requires persistence),
+and separately to compiler-cache uploads via `--persist-compiler-cache`. Use
+`--profile-accelerator` only for performance profiling. Neither removes the
+mandatory full-context/logit parity gate. The separate local IQ235 cache now uses
+reversible v2 keys in `checkpoints-v2`; old ambiguous cache files remain unchanged
+and are not loaded into the new namespace.
 
 The qualification gate is mandatory. A failed check is not a successful inference run. Full-context parity is checked on real checkpoint weights, with identical recurrent states supplied to eager and production block comparisons. Do not change numerical tolerances to pass qualification.
 
@@ -51,8 +68,10 @@ are dropped. The donor remains unchanged. Recalibration begins at a new
 512-token curriculum origin with fresh AdamW moments/scaler, the donor's
 verified next-data cursor and saved learning rate unless explicitly overridden.
 New checkpoints go to `v11-alternating-csa-hca`; inference caches have a new
-namespace. Schema-10 inference is refused on this branch. After a verified
-update, the schema-11 checkpoint can be used for numerical inference testing;
+namespace. Inference explicitly selects the checkpoint architecture: schema 10 executes the
+original fused CSA/HCA weights without migration, while schema 11 executes the
+alternating schedule. No silent fallback between the lineages is permitted.
+After a verified update, the schema-11 checkpoint can be used for numerical inference testing;
 that does not establish quality or long-context capability.
 
 Run in a fresh Colab process, after attaching a supported accelerator:

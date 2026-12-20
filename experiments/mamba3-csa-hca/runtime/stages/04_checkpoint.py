@@ -1,23 +1,26 @@
 begin_cell("checkpoint")
 ROOT=ARTIFACTS; API=api
-from iq_runtime import training as checkpoint_io
-checkpoint_io.configure(api,budget_gib=SETTINGS.bucket_budget_gib)
-from iq_runtime.training import path_sha,paths,get,read_manifests as manifests
+from iq_runtime.model import path_sha
 from iq_runtime.config import SCHEMA, ARCHITECTURE
 
 with stage('checkpoint_recovery'):
-    inventory=paths()
-    orphan=[p for p in inventory if p.startswith(PREFIX+'/checkpoints/') and p.endswith('.pt') and p[:-3]+'.json' not in inventory]
-    event('uncommitted_payloads_ignored',paths=orphan)
-    best,_=manifests()
-    if best['schema']==10 and SETTINGS.mode!='train':
-        raise RuntimeError('No calibrated alternating checkpoint. Run explicit recalibration training before inference.')
+    if SETTINGS.mode=='train':
+        from iq_runtime import training as checkpoint_io
+        checkpoint_io.configure(api,budget_gib=SETTINGS.bucket_budget_gib)
+        inventory=checkpoint_io.paths()
+        orphan=[p for p in inventory if p.startswith(PREFIX+'/checkpoints/') and p.endswith('.pt') and p[:-3]+'.json' not in inventory]
+        event('uncommitted_payloads_ignored',paths=orphan)
+        best,_=checkpoint_io.read_manifests()
+    else:
+        best=INFERENCE_MANIFEST
+        if best['schema']!=SETTINGS.inference_checkpoint_schema:
+            raise RuntimeError('Inference checkpoint schema mismatch')
     event('checkpoint.selected',step=best['step'],tokens=best['tokens_seen'],schema=best['schema'],sha256=best['training_sha256'],path=best['path'])
     # Reuse the selected manifest, avoiding another full manifest scan.
     manifest=best; checkpoint_path=ROOT/'checkpoint.pt'
     p=checkpoint_path
     if not p.exists() or path_sha(p)!=best['training_sha256']:
-        tmp=ROOT/'checkpoint.download'
+        tmp=p.with_suffix('.download')
         API.download_bucket_files(BUCKET,files=[(best['path'],str(tmp))],raise_on_missing_files=True)
         if path_sha(tmp)!=best['training_sha256']: raise IOError('Checkpoint checksum mismatch')
         tmp.replace(p)
@@ -32,7 +35,7 @@ with stage('checkpoint_recovery'):
     if SETTINGS.mode=='train':
         if not isinstance(state.get('migration'),dict) or not isinstance(state.get('cursor'),dict) or not isinstance(state.get('optimizer_updates'),int): raise RuntimeError('Missing continuation metadata')
         if not all(k in state['migration'] for k in ('dataset','dataset_config','revision','skip_docs','seed','start_step','start_lr')): raise RuntimeError('Incomplete data/schedule identity')
-    if state['schema']==10:
+    if state['schema']==10 and SETTINGS.mode=='train':
         legacy_cursor_state={k:state[k] for k in ('schema','step','cursor','migration','datasets_version') if k in state}
         # Prove the historical corpus before building the accelerator model.
         from transformers import AutoTokenizer
@@ -48,9 +51,9 @@ with stage('checkpoint_recovery'):
         legacy_cursor_verified=True
         # The migration is local and uncommitted until a verified optimizer update.
         event('architecture.warm_start',source=state['calibration_source'],attention_modes=state['config']['attention_modes'],optimizer_reset=True,lr=state['migration']['start_lr'])
-    elif state['schema']!=SCHEMA or cfg.get('architecture')!=ARCHITECTURE or state.get('calibration_source',{}).get('sha256')!=manifest.get('source_sha256'):
+    elif state['schema']!=10 and (state['schema']!=SCHEMA or cfg.get('architecture')!=ARCHITECTURE or state.get('calibration_source',{}).get('sha256')!=manifest.get('source_sha256')):
         raise RuntimeError('Alternating checkpoint identity mismatch')
-    elif SETTINGS.recalibration_lr is not None:
+    elif SETTINGS.mode=='train' and SETTINGS.recalibration_lr is not None:
         raise RuntimeError('Changing learning rate on a committed calibration lineage is not allowed')
     if SETTINGS.mode!='train': state={k:state[k] for k in ('schema','config','attention')}
 finish_cell('checkpoint')

@@ -309,7 +309,7 @@ class AttentionCache:
         self.capacity, self.pos, self.window = capacity, 0, z.sliding_window
         self.local = torch.zeros((1,self.window,z.head_dim),device=device,dtype=dtype)
         self.mode=mixer.mode
-        if self.mode not in ('csa','hca'): raise ValueError('invalid attention mode')
+        if self.mode not in ('csa','hca','fused'): raise ValueError('invalid attention mode')
         self.csa = CompressorCache(z.csa_compress_rate,z.head_dim,capacity,device,dtype,True) if self.mode!='hca' else None
         self.index = CompressorCache(z.csa_compress_rate,z.index_head_dim,capacity,device,dtype,True) if self.mode!='hca' else None
         self.hca = CompressorCache(z.hca_compress_rate,z.head_dim,capacity,device,dtype,False) if self.mode!='csa' else None
@@ -354,7 +354,8 @@ class AttentionCache:
             self.index.append(c.index_kv_proj(x),c.index_gate_proj(x),c.index_position_bias,c.index_kv_norm,m.rope)
             assert self.csa.count==self.index.count==(self.pos+t)//z.csa_compress_rate
         if self.hca is not None:
-            self.hca.append(c.compressor_kv_proj(x),c.compressor_gate_proj(x),c.compressor_position_bias,c.compressor_kv_norm,m.rope)
+            kv,gate,bias,norm=m.hca_parameters()
+            self.hca.append(kv(x),gate(x),bias,norm,m.rope)
             assert self.hca.count==(self.pos+t)//z.hca_compress_rate
         hca=self.hca.values() if self.hca is not None else local[:,:0]
         if self.csa is None:
@@ -397,7 +398,8 @@ class AttentionCache:
             self.csa.static_append(c.compressor_kv_proj(x),c.compressor_gate_proj(x),c.compressor_position_bias,c.compressor_kv_norm,m.rope,p,emit_csa)
             self.index.static_append(c.index_kv_proj(x),c.index_gate_proj(x),c.index_position_bias,c.index_kv_norm,m.rope,p,emit_csa)
         if self.hca is not None:
-            self.hca.static_append(c.compressor_kv_proj(x),c.compressor_gate_proj(x),c.compressor_position_bias,c.compressor_kv_norm,m.rope,p,emit_hca)
+            kv,gate,bias,norm=m.hca_parameters()
+            self.hca.static_append(kv(x),gate(x),bias,norm,m.rope,p,emit_hca)
         keys=self.local; hca=self.hca.pool if self.hca is not None else local[:,:0]
         if self.csa is None:
             selected=local[:,None,:0]

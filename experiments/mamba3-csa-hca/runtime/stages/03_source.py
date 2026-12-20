@@ -6,6 +6,10 @@ from transformers import AutoTokenizer
 from huggingface_hub import hf_hub_download as _hf_download
 from iq_runtime.backend import initialize,precision_scope,precision_probe,compile_inference_graph
 with stage('source_and_accelerator'):
+    if SETTINGS.mode=='inference':
+        from iq_runtime.checkpoint import BucketReader
+        INFERENCE_MANIFEST=BucketReader(api).select_inference(SETTINGS.inference_checkpoint_schema)
+        event('checkpoint.preflight',schema=INFERENCE_MANIFEST['schema'],step=INFERENCE_MANIFEST['step'],sha256=INFERENCE_MANIFEST['training_sha256'])
     acc=initialize(TARGET); device,dtype=acc.device,acc.dtype
     def persist_compiler(label):
         if DURABLE is None or COMPILER_KEY is None: return

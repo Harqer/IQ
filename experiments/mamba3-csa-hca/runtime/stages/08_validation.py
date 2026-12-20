@@ -35,7 +35,7 @@ if SETTINGS.mode=='inference' and TARGET!='cpu_int8':
         work=0
         for b in model.blocks:
             if b.i in attention_layers:
-                z=b.mixer.core.config; k=capacity//z.csa_compress_rate if b.mixer.mode=='csa' else 0; h=capacity//z.hca_compress_rate if b.mixer.mode=='hca' else 0; q=min(128,capacity)
+                z=b.mixer.core.config; k=capacity//z.csa_compress_rate if b.mixer.mode!='hca' else 0; h=capacity//z.hca_compress_rate if b.mixer.mode!='csa' else 0; q=min(128,capacity)
                 work=max(work,4*(4*q*z.index_n_heads*k+4*q*z.num_attention_heads*(k+h+z.sliding_window)+2*q*min(k,z.index_topk)*z.head_dim+(min(capacity,z.sliding_window+q)+h+2*(z.sliding_window+min(k,z.index_topk)+h))*z.head_dim+q*z.num_attention_heads*z.head_dim+12*capacity*z.hidden_size))
             else:
                 c=b.mixer.config; tile=min(capacity,policy["prefill_tile_tokens"]); scan=min(tile,policy["ssd_chunk_tokens"])
@@ -266,7 +266,7 @@ if SETTINGS.mode=='inference' and TARGET!='cpu_int8':
                     check_boundary('boundary')
                     # Exercise active sparse selection without exceeding the checkpoint's trained context.
                     # Temporary fixture config only; restore original config even if a test fails.
-                    if m.mode=='csa' and length//z.csa_compress_rate>2:
+                    if m.mode!='hca' and length//z.csa_compress_rate>2:
                         try:
                             m.core.config=dataclasses.replace(z,index_topk=2)
                             check_boundary('forced_sparse_top2')

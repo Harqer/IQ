@@ -301,18 +301,16 @@ def test_disk_full_on_shard_commit_cleans_staging(tmp_path: Path, monkeypatch):
     )
 
 
-def test_aliased_shard_commit_cleans_staging(tmp_path: Path):
+def test_formerly_aliased_shard_names_are_isolated(tmp_path: Path):
     provider, client, cache, _, _ = make_provider(tmp_path)
     store = tmp_path / "store"
     aliased = tmp_path / "aliased.bin"
     aliased.write_bytes(b"a" * 40)
     cache.commit("shards_model-global.safetensors", aliased)
-    with pytest.raises(ValueError):
-        provider.load_global(GLOBAL_KEY)
-    assert [path.name for path in store.iterdir()] == [
-        "shards_model-global.safetensors"
-    ]
-    assert cache.usage() == (40, 1)
+    provider.load_global(GLOBAL_KEY)
+    assert set(store.iterdir()) == {cache.path_for("shards_model-global.safetensors"),cache.path_for("shards/model-global.safetensors")}
+    assert cache.path_for("shards_model-global.safetensors").read_bytes()==b"a"*40
+    assert cache.usage()[1] == 2
     assert provider.counters["bucket_files"] == 1
 
 
