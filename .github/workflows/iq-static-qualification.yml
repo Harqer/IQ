@@ -69,9 +69,25 @@ jobs:
           python -m pip check
       - name: Exact rational oracle versus production FP32
         run: python diagnostics/rmsnorm/analyze.py --target cpu --precision fp32
+      - name: Exhaustive actual tensor rounding and conversion gradient
+        if: always()
+        run: python diagnostics/rmsnorm/test_fp64_rounding.py
       - name: Exact rational oracle versus FP64 arithmetic candidate
         if: always()
         run: python diagnostics/rmsnorm/analyze.py --target cpu --precision fp64
+      - name: Exact rational oracle versus FP64 explicit RNE candidate
+        if: always()
+        run: python diagnostics/rmsnorm/analyze.py --target cpu --precision fp64_rne
+      - name: Qualification-only CLI contract
+        if: always()
+        run: |
+          python experiments/mamba3-csa-hca/runtime/launcher.py --help | grep -- --qualify-only
+          set +e
+          output=$(python experiments/mamba3-csa-hca/runtime/launcher.py --qualify-only --persist-inference 2>&1)
+          status=$?
+          set -e
+          test "$status" -eq 2
+          printf '%s\n' "$output" | grep -- 'qualify-only is read-only'
       - name: Full independent CPU unit suite
         if: always()
         run: python -m unittest discover -s tests -t . -p 'test_*.py'

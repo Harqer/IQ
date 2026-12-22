@@ -62,7 +62,10 @@ def main(argv=None):
     parser.add_argument('--profile-accelerator',action='store_true')
     parser.add_argument('--prompt',default='The capital of France is')
     parser.add_argument('--max-new-tokens',type=int,default=32)
+    parser.add_argument('--qualify-only',action='store_true',help='Run real startup and numerical qualification; do not enter generation or publish durable state')
     args=parser.parse_args(argv)
+    if args.qualify_only and (args.persist_inference or args.resume_inference or args.persist_compiler_cache):
+        parser.error('--qualify-only is read-only; durable persistence/resume is not permitted')
     if 'torch' in sys.modules or 'torch_tpu' in sys.modules:
         raise RuntimeError('Launch this script in a fresh Python process before importing Torch')
     sys.dont_write_bytecode=True
@@ -76,6 +79,9 @@ def main(argv=None):
     print('SOURCE VERIFIED:',run.revision,flush=True)
     run.initialize()
     run.qualify()
+    if args.qualify_only:
+        print('NUMERICAL QUALIFICATION PASSED; generation not run; production_certified=false',flush=True)
+        return
     run.generate()
 
 
