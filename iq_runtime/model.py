@@ -180,7 +180,7 @@ def parallel_prefill_features(mixer, x, state=None, chunk_size=32, *, chunk_fn=N
         zg=z.float().unsqueeze(2)*c.mimo_z.permute(1,0,2).float()[None,None]
         y=mimo_rank_contract(o*zg*zg.sigmoid(),c.mimo_o.permute(1,0,2).float())
     # The rank contraction must finish in FP32 before the projection cast.
-    return y.reshape(b,t,c.d_inner),CPUMamba3State(angle=angles[:,-1],ssm=ss,k=pk,v=pv)
+    return y.reshape(b,t,c.d_inner),CPUMamba3State(angle=angles[:,-1].clone(memory_format=torch.contiguous_format),ssm=ss,k=pk,v=pv)
 
 def project_mamba_features(mixer, features, dtype):
     return mixer.core.out_proj(features.to(dtype))

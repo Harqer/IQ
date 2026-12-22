@@ -74,7 +74,7 @@ class SSDBoundaryTests(unittest.TestCase):
                                 mixer, piece, state, chunk_size=8,
                                 chunk_fn=checked_chunk,
                             )
-                            for tensor in (state.k, state.v):
+                            for tensor in (state.angle, state.ssm, state.k, state.v):
                                 self.assertTrue(tensor.requires_grad)
                                 self.assertTrue(tensor.is_contiguous())
                                 self.assertEqual(tensor.storage_offset(), 0)

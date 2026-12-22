@@ -73,6 +73,10 @@ if SETTINGS.mode=='inference' and TARGET!='cpu_int8':
         return logits
 
     def check_close(label,actual,expected,top=False,*,required=True):
+        if actual.shape != expected.shape:
+            event("parity",test=label,passed=False,reason="shape_mismatch",actual_shape=list(actual.shape),expected_shape=list(expected.shape))
+            if required: raise AssertionError(label+" shape mismatch; generation is blocked")
+            return False
         a,b=actual.float(),expected.float(); delta=a-b
         finite=torch.isfinite(a).all() & torch.isfinite(b).all()
         close=(delta.abs()<=PARITY_ATOL+PARITY_RTOL*b.abs()).all()

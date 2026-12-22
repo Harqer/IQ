@@ -13,7 +13,7 @@ from fp64_rounding import round_fp64, cast_fp64
 from iq_model.norm import rms_norm_fp32
 from iq_runtime import qualification as qual
 from iq_runtime.backend import (
-    initialize, eager_scope, precision_scope, compile_inference_graph,
+    initialize, eager_scope, precision_scope, compile_inference_graph, precision_probe,
 )
 
 
@@ -60,10 +60,87 @@ def cases(dtypes):
     g = torch.Generator().manual_seed(752)
     for dtype in dtypes:
         yield str(dtype) + "/block5", *fixture(dtype)
+        yield str(dtype) + "/block13_bc", *qual.mamba_bc_norm_fixture(dtype), 1e-5
         x = torch.randn(2, 3, 4, 128, generator=g).to(dtype)
         w = torch.randn(128, generator=g).to(dtype).float()
         yield str(dtype) + "/seed752_weighted", x, w, 1e-5
         yield str(dtype) + "/seed752_unweighted", x, None, 1e-6
+
+
+def attention_boundary(device, dtype, backend, deferred, mode):
+    """Synthetic real CSA/HCA cache operators; cross both actual group rates."""
+    from iq_runtime.model import AttentionMixer, original_attention_forward
+    from iq_runtime.cache import AttentionCache
+    from iq_model.attention.compressed import CompressedContextConfig
+
+    torch.manual_seed(12)
+    cfg = CompressedContextConfig(
+        hidden_size=8, num_attention_heads=2, head_dim=4, q_lora_rank=8,
+        partial_rotary_dim=4, max_position_embeddings=512, sliding_window=7,
+        csa_compress_rate=4, hca_compress_rate=128, o_groups=1, o_lora_rank=4,
+        index_n_heads=2, index_head_dim=4, index_topk=2,
+    )
+    m = AttentionMixer(cfg, mode).eval().to(device, dtype=torch.float32)
+    x = (torch.randn(1, 130, 8) * .1).to(device, dtype=dtype)
+    # Same numerical thresholds as the production runtime.
+    def check(a, b):
+        torch.testing.assert_close(a.cpu(), b.cpu(), atol=.05, rtol=.01)
+
+    with torch.inference_mode(), eager_scope(device, deferred), precision_scope(device), torch.autocast(device_type=device.type, dtype=dtype):
+        q = torch.tensor([129], device=device)
+        target = torch.zeros(1, dtype=torch.long, device=device)
+        retrieval = torch.zeros(1, device=device)
+        expected, _ = m(x, q, target, retrieval)
+        original, _ = original_attention_forward(m, x, q, target, retrieval)
+        check(expected, original)
+        full = AttentionCache(m, 130, device, dtype)
+        full.prefill(m, x)
+        for compiled in (False, True):
+            cache = AttentionCache(m, 130, device, dtype)
+            before = cache.bytes()
+            fn = compile_inference_graph(cache.static_decode, backend) if compiled else None
+            out = [cache.prefill(m, x[:, :126])]
+            for piece in x[:, 126:].split(1, dim=1):
+                out.append(cache.decode(m, piece, compiled=fn))
+            check(torch.cat(out, 1), expected)
+            assert cache.bytes() == before and cache.pos == 130
+            for (name, comp), (ref_name, ref) in zip(cache.compressors(), full.compressors(), strict=True):
+                assert name == ref_name and (comp.count, comp.tail) == divmod(130, comp.rate) == (ref.count, ref.tail)
+                check(comp.pool[:, :comp.count], ref.pool[:, :ref.count])
+                check(comp.pending_k[:, :comp.tail], ref.pending_k[:, :ref.tail])
+                check(comp.pending_g[:, :comp.tail], ref.pending_g[:, :ref.tail])
+                if comp.overlap:
+                    check(comp.prev_k, ref.prev_k)
+                    check(comp.prev_g, ref.prev_g)
+            print(mode, "compiled" if compiled else "eager", "PASS", flush=True)
+
+
+def run_gate(gate, device, target):
+    from iq_runtime.config import Settings
+    backend = "tpu" if target == "tpu" else "aot_eager"
+    deferred = target == "tpu"
+    dtype = torch.bfloat16
+    policy = Settings().inference_policy("tpu")
+    policy.update(mamba_prefill_compile_backend=backend, mamba_compile_backend=backend,
+                  deferred_fusion=deferred)
+    if gate == "precision":
+        a = torch.full((2, 2), 300., device=device)
+        with precision_scope(device), torch.autocast(device_type=device.type, dtype=dtype):
+            assert (a @ a).dtype == dtype
+            with torch.autocast(device_type=device.type, enabled=False):
+                torch.testing.assert_close((a.float() @ a.float()).cpu(),
+                                           torch.full((2, 2), 180000.), rtol=1e-5, atol=1.)
+        result = precision_probe(device, backend=backend, compute_dtype=dtype)
+    elif gate == "bc":
+        result = qual.verify_mamba_bc_norm(device, dtype, backend, deferred)
+    elif gate == "residual":
+        result = qual.verify_residual_rms_norm(device, dtype, backend, deferred)
+    elif gate == "mamba":
+        result = qual.verify_mamba_prefill_graph(device, dtype, policy, .05, .01)
+    else:
+        attention_boundary(device, dtype, backend, deferred, gate)
+        result = {"parity": True}
+    print("GATE PASS:", gate, json.dumps(result), flush=True)
 
 
 def main():
@@ -71,6 +148,7 @@ def main():
     p = argparse.ArgumentParser()
     p.add_argument("--target", choices=["cpu", "tpu"], required=True)
     p.add_argument("--threads", type=int, default=1)
+    p.add_argument("--gate", choices=["precision", "bc", "residual", "mamba", "csa", "hca"])
     p.add_argument("--precision", choices=["fp32", "fp64", "fp64_rne"], default="fp32")
     args = p.parse_args()
     torch.set_num_threads(args.threads)
@@ -99,6 +177,9 @@ def main():
         dtypes = (torch.bfloat16, torch.float16)
     print("TORCH", torch.__version__, "THREADS", torch.get_num_threads(),
           "PRECISION", args.precision, flush=True)
+    if args.gate is not None:
+        run_gate(args.gate, device, args.target)
+        return
     if args.precision != "fp32":
         # Metadata alone does not prove the backend retains 53 significant bits.
         v = torch.tensor([1.0 + 2.0**-40], dtype=torch.float64, device="cpu")

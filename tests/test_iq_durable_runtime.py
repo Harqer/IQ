@@ -1,4 +1,5 @@
 """Regression tests for the actual source paths, with no paid hardware or model downloads."""
+import ast
 import json
 import logging
 import tempfile
@@ -13,6 +14,20 @@ from tests.iq_durable_fixture import mixer, ctx
 
 
 class PermanentRuntimeTests(unittest.TestCase):
+    def test_required_parity_rejects_broadcast_compatible_shapes(self):
+        path = Path(__file__).resolve().parents[1] / "experiments/mamba3-csa-hca/runtime/stages/08_validation.py"
+        tree = ast.parse(path.read_text())
+        fn = next(n for n in ast.walk(tree) if isinstance(n, ast.FunctionDef) and n.name == "check_close")
+        events = []
+        namespace = {"torch": torch, "PARITY_ATOL": .05, "PARITY_RTOL": .01, "event": lambda *args, **kwargs: events.append(kwargs)}
+        exec(compile(ast.Module(body=[fn], type_ignores=[]), str(path), "exec"), namespace)
+        compare = namespace["check_close"]
+        with self.assertRaisesRegex(AssertionError, "shape mismatch"):
+            compare("invalid", torch.zeros(4), torch.zeros(1, 4))
+        self.assertFalse(compare("optional", torch.zeros(4), torch.zeros(1, 4), required=False))
+        self.assertEqual(events[-1]["reason"], "shape_mismatch")
+        self.assertTrue(compare("valid", torch.zeros(1, 4), torch.zeros(1, 4)))
+
     def test_seed_uses_canonical_summaries_and_only_projects_each_token_once(self):
         for mode in ('csa','hca'):
             for dtype in (torch.float32,torch.bfloat16):

@@ -93,17 +93,8 @@ def verify_mamba_rank_precision(device,backend,deferred):
     return True
 
 
-@torch.inference_mode()
-def verify_mamba_bc_norm(device, dtype, backend, deferred):
-    """Captured BF16 rounding-midpoint check before model recovery.
-
-    Use the sensitive 128-channel input from Block 13 with a synthetic
-    scale vector except for lane 119; retain the original rank/tile geometry.
-    Run the real shared B/C module, independently rounded on CPU in FP64.
-    """
-    from iq_model.state.mamba3_cpu import _RMSNormCPU
-    from .backend import compile_inference_graph
-
+def mamba_bc_norm_fixture(dtype):
+    """Captured Block 13 B/C operands, shared by qualification and diagnostics."""
     row = torch.tensor([
         -0.23046875, 0.07763671875, -0.5703125, -1.3359375, -1.6640625, -1.0390625, -1.7265625, -1.984375,
         -0.28125, -0.041259765625, -1.765625, -1.671875, -1.265625, -1.6484375, 0.7421875, -0.5859375,
@@ -125,6 +116,21 @@ def verify_mamba_bc_norm(device, dtype, backend, deferred):
     x = row.reshape(1,1,1,1,128).expand(1,6,4,1,128).contiguous()
     weight = torch.ones(128, dtype=dtype, device="cpu")
     weight[119] = 0.96484375
+    return x, weight
+
+
+@torch.inference_mode()
+def verify_mamba_bc_norm(device, dtype, backend, deferred):
+    """Captured BF16 rounding-midpoint check before model recovery.
+
+    Use the sensitive 128-channel input from Block 13 with a synthetic
+    scale vector except for lane 119; retain the original rank/tile geometry.
+    Run the real shared B/C module, independently rounded on CPU in FP64.
+    """
+    from iq_model.state.mamba3_cpu import _RMSNormCPU
+    from .backend import compile_inference_graph
+
+    x, weight = mamba_bc_norm_fixture(dtype)
     xd = x.double()
     expected = (xd * weight.double() / (xd.square().mean(-1,keepdim=True)+1e-5).sqrt()).to(dtype)
     if dtype == torch.bfloat16 and expected[0,0,2,0,119].item() != -1.4609375:
@@ -216,6 +222,7 @@ def verify_mamba_prefill_graph(device,dtype,policy,atol,rtol):
     def new(backend):
         return IQSession(model,length+1,device,dtype,parallel_prefill,CPUMamba3State,[],
                          mamba_prefill_compile_backend=backend,ssd_chunk_fn=parallel_chunk,
+                         mamba_compile_backend=policy['mamba_compile_backend'] if backend is not None else None,
                          prefill_tile_tokens=tile,ssd_chunk_tokens=chunk,deferred_fusion=policy['deferred_fusion'])
     compiled=new(policy['mamba_prefill_compile_backend']); eager=new(None)
     try:
@@ -229,7 +236,15 @@ def verify_mamba_prefill_graph(device,dtype,policy,atol,rtol):
             torch.testing.assert_close(a,b,atol=atol,rtol=rtol)
         if compiled.pos!=length or compiled.states[1].ssm.dtype!=torch.float32 or compiled.states[1].angle.dtype!=torch.float32:
             raise RuntimeError('compiled Mamba prefill startup state contract failed')
-        return {'tile_tokens':tile,'ssd_chunk_tokens':chunk,'prompt_tokens':length,'state':'fp32','parity':True}
+        torch.testing.assert_close(compiled.run([length+1]).cpu(),eager.run([length+1]).cpu(),atol=atol,rtol=rtol)
+        for name in ('angle','ssm','k','v'):
+            a=getattr(compiled.states[1],name).cpu(); b=getattr(eager.states[1],name).cpu()
+            if not torch.isfinite(a).all() or not torch.isfinite(b).all():
+                raise FloatingPointError('nonfinite decode startup state: '+name)
+            torch.testing.assert_close(a,b,atol=atol,rtol=rtol)
+        if compiled.pos!=length+1 or eager.pos!=length+1:
+            raise RuntimeError('decode startup position contract failed')
+        return {'tile_tokens':tile,'ssd_chunk_tokens':chunk,'prompt_tokens':length,'decode_tokens':1,'state':'fp32','parity':True}
     finally:
         compiled.close();eager.close()
 

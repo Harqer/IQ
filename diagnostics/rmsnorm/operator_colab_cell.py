@@ -1,55 +1,88 @@
-from pathlib import Path
+"""Bulk operator-only qualification from an immutable git revision."""
+import argparse
+from concurrent.futures import ThreadPoolExecutor
+import json
 import os
+from pathlib import Path
 import subprocess
 import sys
+import tarfile
 import tempfile
-import py_compile
 
-repo = Path("/content/IQ-inference-b64326a")
-revision = "339191ac561f749af49851139602076d79303ba8"
-source_revision = subprocess.check_output(
-    ["git", "-C", str(repo), "rev-parse", "HEAD"], text=True
-).strip()
-print("ACTUAL IQ SOURCE:", source_revision, flush=True)
-assert not subprocess.check_output(
-    ["git", "-C", str(repo), "status", "--porcelain"], text=True
-).strip(), "IQ checkout is not clean"
-root = Path(tempfile.mkdtemp(prefix="iq-exact-qualification-"))
-subprocess.run(
-    ["git", "-C", str(repo), "fetch", "--no-tags", "origin",
-     "refs/heads/ci/iq-rmsnorm-static-qualification"],
-    check=True,
-)
-for name in ("analyze.py", "exact_oracle.py", "fp64_rounding.py"):
-    code = subprocess.check_output(
-        ["git", "-C", str(repo), "show",
-         f"{revision}:diagnostics/rmsnorm/{name}"]
-    )
-    target = root / name
-    target.write_bytes(code)
-    py_compile.compile(str(target), doraise=True)
 
-results = {}
-for variant in ("fp32", "fp64", "fp64_rne"):
-    env = os.environ.copy()
-    env["PYTHONPATH"] = str(repo) + os.pathsep + env.get("PYTHONPATH", "")
-    env["TORCH_TPU_TIER3_COMPILATION_CACHE_ROOT"] = str(root / variant)
-    log = root / f"{variant}.log"
-    print("QUALIFYING:", variant, flush=True)
-    with log.open("w") as f:
-        p = subprocess.Popen(
-            [sys.executable, "-B", "-u", str(root / "analyze.py"),
-             "--target", "tpu", "--precision", variant],
-            cwd=repo, env=env, stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT, text=True, bufsize=1,
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--repo", type=Path, required=True)
+    parser.add_argument("--revision", required=True)
+    parser.add_argument("--target", choices=("cpu", "tpu"), default="tpu")
+    parser.add_argument("--timeout", type=int, default=600)
+    args = parser.parse_args()
+    revision = subprocess.check_output(
+        ["git", "-C", str(args.repo), "rev-parse", args.revision + "^{commit}"],
+        text=True,
+    ).strip()
+    if revision != args.revision:
+        raise RuntimeError("Qualification requires an exact full commit SHA")
+    root = Path(tempfile.mkdtemp(prefix="iq-bulk-qualification-"))
+    source = root / "source"
+    source.mkdir()
+    archive = root / "source.tar"
+    with archive.open("wb") as f:
+        subprocess.run(
+            ["git", "-C", str(args.repo), "archive", "--format=tar", revision],
+            check=True, stdout=f,
         )
-        if p.stdout is None:
-            raise RuntimeError("Worker stdout unavailable")
-        for line in p.stdout:
-            f.write(line)
-            f.flush()
-            if not line.startswith(("I0000", "W0000")):
-                print(line, end="", flush=True)
-        results[variant] = p.wait()
-print("EXIT CODES:", results)
-print("LOG DIRECTORY:", root)
+    with tarfile.open(archive) as package:
+        package.extractall(source, filter="data")
+    archive.unlink()
+    script = source / "diagnostics/rmsnorm/analyze.py"
+    print("SOURCE:", revision, "TARGET:", args.target, "LOGS:", root, flush=True)
+
+    jobs = [(gate, "--gate", gate) for gate in
+            ("precision", "bc", "residual", "mamba", "csa", "hca")]
+    jobs += [(variant, "--precision", variant) for variant in
+             ("fp32", "fp64", "fp64_rne")]
+
+    def run(job):
+        name, flag, value = job
+        env = os.environ.copy()
+        env["PYTHONPATH"] = str(source)
+        env["PYTHONDONTWRITEBYTECODE"] = "1"
+        env["OMP_NUM_THREADS"] = "1"
+        env["MKL_NUM_THREADS"] = "1"
+        env["TORCH_TPU_TIER2_COMPILATION_CACHE"] = "disabled"
+        env["TORCH_TPU_TIER3_COMPILATION_CACHE_ROOT"] = str(root / ("cache-" + name))
+        log = root / (name + ".log")
+        print("START", name, flush=True)
+        try:
+            with log.open("w") as f:
+                result = subprocess.run(
+                    [sys.executable, "-B", "-u", str(script), "--target",
+                     args.target, flag, value],
+                    cwd=source, env=env, stdout=f, stderr=subprocess.STDOUT,
+                    timeout=args.timeout,
+                )
+            code = result.returncode
+        except subprocess.TimeoutExpired:
+            code = 124
+        except OSError as exc:
+            print("START FAILED", name, str(exc), flush=True)
+            code = 125
+        lines = log.read_text(errors="replace").splitlines() if log.exists() else []
+        tail = [line for line in lines if not line.startswith(("I0000", "W0000"))][-25:]
+        print("\n".join([f"END {name} exit={code}", *tail]), flush=True)
+        return name, code
+
+    # A single chip must not run multiple TPU owners at once.
+    with ThreadPoolExecutor(max_workers=1 if args.target == "tpu" else 2) as pool:
+        results = dict(pool.map(run, jobs))
+    report = {"revision": revision, "target": args.target,
+              "results": results, "all_passed": all(code == 0 for code in results.values())}
+    (root / "report.json").write_text(json.dumps(report, indent=2) + "\n")
+    print("BULK REPORT", json.dumps(report, indent=2), "LOGS:", root, flush=True)
+    if not report["all_passed"]:
+        raise SystemExit(1)
+
+
+if __name__ == "__main__":
+    main()
