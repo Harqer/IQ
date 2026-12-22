@@ -62,6 +62,7 @@ def main(argv=None):
     parser.add_argument('--profile-accelerator',action='store_true')
     parser.add_argument('--prompt',default='The capital of France is')
     parser.add_argument('--max-new-tokens',type=int,default=32)
+    parser.add_argument('--context-window',type=int,default=None,help='Qualify this many total tokens; defaults to the trained baseline or request length, whichever is larger')
     parser.add_argument('--qualify-only',action='store_true',help='Run real startup and numerical qualification; do not enter generation or publish durable state')
     args=parser.parse_args(argv)
     if args.qualify_only and (args.persist_inference or args.resume_inference or args.persist_compiler_cache):
@@ -75,7 +76,8 @@ def main(argv=None):
                        inference_checkpoint_schema=args.checkpoint_schema,
                        persist_inference=args.persist_inference,resume_inference=args.resume_inference,
                        persist_compiler_cache=args.persist_compiler_cache,profile_accelerator=args.profile_accelerator,
-                       prompt=args.prompt,max_new_tokens=args.max_new_tokens))
+                       prompt=args.prompt,max_new_tokens=args.max_new_tokens,
+                        inference_context_window=args.context_window))
     print('SOURCE VERIFIED:',run.revision,flush=True)
     run.initialize()
     run.qualify()

@@ -42,6 +42,10 @@ mandatory full-context/logit parity gate. The separate local IQ235 cache now use
 reversible v2 keys in `checkpoints-v2`; old ambiguous cache files remain unchanged
 and are not loaded into the new namespace.
 
+### Inference context selection
+
+The completed curriculum length is reported as training metadata rather than a hard inference ceiling. An actual prompt plus generation budget may exceed it, subject to the checkpoint's positional domain, memory admission and numerical validation. To explicitly test a longer window even on a short prompt, set `--context-window 4096` (or another size supported by the loaded checkpoint). This selects an allocation and full-length qualification window, not a declaration of trained context or retrieval quality. Without an explicit window, the runtime chooses the larger of its trained baseline, required attention boundary fixture, and actual request, within the positional domain. Extrapolation requires a successful full-window check. The runtime does not silently shrink a rejected request or change RoPE/Mamba dynamics. The CPU fallback retains its separate resource cap and is not quality-qualified.
+
 The qualification gate is mandatory. A failed check is not a successful inference run. Full-context parity is checked on real checkpoint weights, with identical recurrent states supplied to eager and production block comparisons. Do not change numerical tolerances to pass qualification.
 
 The canonical recurrence retains Mamba-3 rank-4 recurrent decoding, FP32 state updates and rotary semantics. Prefill uses the layer-specific CSA or HCA attention calculation and seeds only its active cache in the same pass. Compiler tracing is opt-in. Optional diagnostic archives are budgeted separately from essential evidence. Profiler captures are separate from generation timing and trace loss is reported rather than suppressed.

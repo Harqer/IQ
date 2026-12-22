@@ -33,6 +33,7 @@ class Settings:
     allow_cpu_int8: bool = True # inference only
     prompt: str = 'The capital of France is'
     max_new_tokens: int = 32
+    inference_context_window: Optional[int] = None # requested qualification window; None follows request size
     compile_attention: bool = True # TPU full-graph; T4 uses native ATen CUDA
     compile_mamba_decode: Optional[bool] = None # auto: TPU on; T4 native ATen; parity required
     tpu_deferred_fusion: bool = True
@@ -84,6 +85,11 @@ class Settings:
         if self.recalibration_lr is not None:
             import math
             if isinstance(self.recalibration_lr,bool) or not isinstance(self.recalibration_lr,(int,float)) or not math.isfinite(self.recalibration_lr) or self.recalibration_lr<=0: raise ValueError('invalid recalibration_lr')
+        if self.inference_context_window is not None:
+            if type(self.inference_context_window) is not int or self.inference_context_window <= 0:
+                raise ValueError('inference_context_window must be a positive integer')
+            if self.mode != 'inference':
+                raise ValueError('inference_context_window is inference-only')
         if self.mode=='train' and self.backend=='cpu_int8': raise ValueError('CPU training is prohibited')
         for name in ('max_new_tokens','checkpoint_every_updates','cpu_context_limit','train_rows','batch_override','bucket_budget_gib','overflow_retries'):
             x=getattr(self,name)
@@ -126,3 +132,30 @@ def training_end(step, rows):
 def trained_context(step):
     if not 0<step<=TOTAL: raise ValueError('invalid trained cursor')
     return context(step-1)[0]
+
+def resolve_inference_context(*, trained_tokens: int, positional_limit: int,
+                              prompt_tokens: int, new_tokens: int,
+                              minimum_window: int = 1,
+                              requested_window: Optional[int] = None) -> int:
+    """Select a qualification/allocation window without treating training as a ceiling.
+
+    The checkpoint's positional domain is a hard runtime bound, not a proof of
+    accuracy. An explicit window selects the length to qualify; without one,
+    preserve the trained-window baseline and grow to fit the actual request.
+    Memory and numerical admission remain mandatory at the selected length.
+    """
+    for name, value in (("trained_tokens", trained_tokens), ("positional_limit", positional_limit),
+                        ("prompt_tokens", prompt_tokens), ("new_tokens", new_tokens),
+                        ("minimum_window", minimum_window)):
+        if type(value) is not int or value <= 0:
+            raise ValueError(name + " must be a positive integer")
+    if requested_window is not None and (type(requested_window) is not int or requested_window <= 0):
+        raise ValueError("requested_window must be a positive integer")
+    required = max(prompt_tokens + new_tokens, minimum_window)
+    window = (max(min(trained_tokens, positional_limit), required)
+              if requested_window is None else requested_window)
+    if window < required:
+        raise ValueError(f"Requested context {window} is smaller than required {required} tokens")
+    if window > positional_limit:
+        raise ValueError(f"Requested context {window} exceeds positional/resource limit {positional_limit}")
+    return window

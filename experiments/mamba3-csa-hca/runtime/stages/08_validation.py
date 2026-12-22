@@ -7,11 +7,22 @@ if SETTINGS.mode=='inference' and TARGET!='cpu_int8':
         (WORK/stale).unlink(missing_ok=True)
     status('validating')
     with stage('inference_input_validation'):
+        from iq_runtime.config import resolve_inference_context
         TRAINED_CONTEXT=trained_context(manifest['step'])
-        MAX_CONTEXT=min(TRAINED_CONTEXT,min(b.mixer.core.config.max_position_embeddings for b in model.blocks if b.i in LAYERS))
+        attention_configs=[b.mixer.core.config for b in model.blocks if b.i in LAYERS]
+        POSITIONAL_LIMIT=min(z.max_position_embeddings for z in attention_configs)
+        boundary=max(max(z.sliding_window,z.hca_compress_rate,z.csa_compress_rate)+2 for z in attention_configs)
         ids=tokenizer.encode(PROMPT,add_special_tokens=True)
-        if not ids or MAX_NEW_TOKENS<=0 or len(ids)+MAX_NEW_TOKENS>MAX_CONTEXT:
-            raise ValueError(f'Invalid prompt/generation budget: prompt={len(ids)}, new={MAX_NEW_TOKENS}, context={MAX_CONTEXT}')
+        MAX_CONTEXT=resolve_inference_context(
+            trained_tokens=TRAINED_CONTEXT,positional_limit=POSITIONAL_LIMIT,
+            prompt_tokens=len(ids),new_tokens=MAX_NEW_TOKENS,
+            minimum_window=boundary,requested_window=SETTINGS.inference_context_window)
+        if MAX_CONTEXT>TRAINED_CONTEXT and not FULL_CONTEXT_TEST:
+            raise RuntimeError('Extrapolation requires full requested-context qualification')
+        CONTEXT_LIMITS={'trained_tokens':TRAINED_CONTEXT,'positional_limit':POSITIONAL_LIMIT,
+                        'requested_window':SETTINGS.inference_context_window,'qualification_window':MAX_CONTEXT,
+                        'request_tokens':len(ids)+MAX_NEW_TOKENS,'extrapolation':MAX_CONTEXT>TRAINED_CONTEXT}
+        event('inference.context',**CONTEXT_LIMITS)
         if model.training: raise RuntimeError('Inference requires eval mode')
         policy=SETTINGS.inference_policy(TARGET)
         event('inference.policy',**policy)
@@ -185,7 +196,7 @@ if SETTINGS.mode=='inference' and TARGET!='cpu_int8':
                 if not qualification_valid(recovered,PORTABLE_KEY,MAX_NEW_TOKENS,stop_token_ids(tokenizer),MAX_CONTEXT,FULL_CONTEXT_TEST,len(tokenizer)):
                     raise RuntimeError('Saved qualification evidence failed compatibility checks')
                 if live_first_token!=recovered['verified_ids'][0]: raise RuntimeError('Saved qualification first token changed')
-                record=dict(recovered,source_run_id=recovered.get('source_run_id',recovered['run_id']),run_id=RUN_ID,fingerprint=fingerprint(),qualification_reused=True)
+                record=dict(recovered,context_limits=CONTEXT_LIMITS,source_run_id=recovered.get('source_run_id',recovered['run_id']),run_id=RUN_ID,fingerprint=fingerprint(),qualification_reused=True)
                 event('qualification.reused',key=PORTABLE_KEY,source_run_id=record['source_run_id'])
     recovered_phases=[]
     def recover_phase(name):
@@ -196,7 +207,7 @@ if SETTINGS.mode=='inference' and TARGET!='cpu_int8':
             if not saved: return None
             data=json.loads(DURABLE.fetch(saved,WORK/('recovered-'+name+'.json')).read_bytes())
             if data.get('schema')!=1 or data.get('key')!=key or data.get('phase')!=name or data.get('passed') is not True: raise RuntimeError('Invalid recovered phase evidence')
-            if name=='context' and (not isinstance(data.get('context'),dict) or data['context'].get('context')!=MAX_CONTEXT or data['context'].get('passed') is not True): raise RuntimeError('Invalid recovered trained-context evidence')
+            if name=='context' and (not isinstance(data.get('context'),dict) or data['context'].get('context')!=MAX_CONTEXT or data['context'].get('passed') is not True): raise RuntimeError('Invalid recovered context-window evidence')
             recovered_phases.append(name)
             event('qualification.phase_reused',phase=name,source_run_id=data['run_id'])
             return data
@@ -241,7 +252,7 @@ if SETTINGS.mode=='inference' and TARGET!='cpu_int8':
                     if b.i not in LAYERS: continue
                     m=b.mixer; z=m.core.config
                     length=max(z.sliding_window,z.hca_compress_rate,z.csa_compress_rate)+2
-                    assert length<=MAX_CONTEXT,'boundary fixture exceeds trained context'
+                    assert length<=MAX_CONTEXT,'boundary fixture exceeds selected qualification window'
                     x=torch.randn((1,length,z.hidden_size),generator=rng,device="cpu",dtype=torch.float32).to(device=device,dtype=dtype)*0.25
                     q=torch.tensor([length-1],device=device); target=torch.zeros(1,device=device,dtype=torch.long); retrieval=torch.zeros(1,device=device)
                     expected,_=m(x,q,target,retrieval)
@@ -268,7 +279,7 @@ if SETTINGS.mode=='inference' and TARGET!='cpu_int8':
                         prefix=torch.cat([partial.forward(m,p) for p in x[:,:shorter].split(min(127,z.sliding_window),dim=1)],1)
                         check_close(f'attention_{b.i}_{tag}_causal',prefix,torch.cat(out,1)[:,:shorter])
                     check_boundary('boundary')
-                    # Exercise active sparse selection without exceeding the checkpoint's trained context.
+                    # Exercise active sparse selection at a short, independent boundary fixture.
                     # Temporary fixture config only; restore original config even if a test fails.
                     if m.mode!='hca' and length//z.csa_compress_rate>2:
                         try:
@@ -283,13 +294,13 @@ if SETTINGS.mode=='inference' and TARGET!='cpu_int8':
                 event('selection.fixture.ok',forced_sparse=True)
 
             commit_phase('attention')
-        # Single trained-context qualification. A deterministic text prefix fills the context; the real prompt is unchanged for generation.
+        # Single selected-window qualification. A deterministic text prefix fills the context; the real prompt is unchanged for generation.
         context_record=None
         if FULL_CONTEXT_TEST:
             old_context=recover_phase('context')
             if old_context is not None: context_record=dict(old_context['context'],historical=True,source_run_id=old_context['run_id'])
             else:
-                with stage('trained_context_parity'):
+                with stage('requested_context_parity'):
                     seed=tokenizer.encode(' Cache qualification checks causal context and recurrent memory.',add_special_tokens=False)
                     if not seed: raise RuntimeError('Empty qualification seed')
                     qlen=MAX_CONTEXT-2
@@ -297,7 +308,7 @@ if SETTINGS.mode=='inference' and TARGET!='cpu_int8':
                     session=make_session(MAX_CONTEXT)
                     try:
                         timer=Timer(); acc.reset_peak(); cached,first,_=timer.run(lambda:session.run(prefix,check_finite=False))
-                        ref=reference_logits(prefix); check_close('trained_context_prefill',cached,ref,top=True)
+                        ref=reference_logits(prefix); check_close('requested_context_prefill',cached,ref,top=True)
                         tokens=list(prefix); times=[]
                         for i in range(2):
                             chosen=int(ref.argmax().cpu().item()); tokens.append(chosen)
@@ -305,13 +316,13 @@ if SETTINGS.mode=='inference' and TARGET!='cpu_int8':
                             qualify_decode_blocks(session,block_inputs,block_outputs)
                             del block_inputs,block_outputs
                             cached,cm,_=timer.run(lambda:session.run([chosen],check_finite=False))
-                            check_close(f'trained_context_decode_{i}',cached,ref,top=True); times.append({'cached_ms':cm,'reference_ms':rm,'reference_hooks':True})
+                            check_close(f'requested_context_decode_{i}',cached,ref,top=True); times.append({'cached_ms':cm,'reference_ms':rm,'reference_hooks':True})
                         assert session.pos==MAX_CONTEXT
                         try: session.run([tokens[-1]])
                         except ValueError: pass
-                        else: raise AssertionError('trained-context capacity guard failed')
-                        context_record={'context':MAX_CONTEXT,'prefill_tokens':qlen,'decode_steps':2,'prefill_ms':first,'timings':times,'peak_allocated_bytes':acc.peak(),'passed':True}
-                        event('trained_context.complete',**context_record)
+                        else: raise AssertionError('qualified context capacity guard failed')
+                        context_record={'context':MAX_CONTEXT,'trained_tokens':TRAINED_CONTEXT,'extrapolation':MAX_CONTEXT>TRAINED_CONTEXT,'prefill_tokens':qlen,'decode_steps':2,'prefill_ms':first,'timings':times,'peak_allocated_bytes':acc.peak(),'passed':True}
+                        event('requested_context.complete',**context_record)
                     finally: session.close()
                 gc.collect()
 
@@ -354,10 +365,10 @@ if SETTINGS.mode=='inference' and TARGET!='cpu_int8':
             record={'fingerprint':fingerprint(),'verified_ids':tuple(verified),'timings':timings,'original_checks':original_checks,'mimo_layers':18,'attention_layers':6,'checked_steps':len(verified),'cache_bytes':initial,'peak_allocated_bytes':acc.peak(),'peak_reserved_bytes':acc.peak_reserved(),'trained_context':context_record,'run_id':RUN_ID}
             atomic_json(WORK/'parity.json',record)
             event('parity.complete',steps=len(verified),original_full_model_checks=original_checks,context_limit=MAX_CONTEXT,cache_bytes=initial)
-        record.update(portable_key=PORTABLE_KEY,qualification_reused=False,source_run_id=RUN_ID,recovered_phases=recovered_phases)
+        record.update(context_limits=CONTEXT_LIMITS,portable_key=PORTABLE_KEY,qualification_reused=False,source_run_id=RUN_ID,recovered_phases=recovered_phases)
     atomic_json(WORK/'parity.json',record)
     PARITY_RECORD=record
-    status("numerical_gate_passed",fingerprint=record["fingerprint"],trained_context=record['trained_context'],qualification_reused=record['qualification_reused'])
+    status("numerical_gate_passed",fingerprint=record["fingerprint"],trained_context=record['trained_context'],context_limits=CONTEXT_LIMITS,qualification_reused=record['qualification_reused'])
     if DURABLE is not None and SETTINGS.persist_inference:
         if not record['qualification_reused']:
             with stage('qualification_commit'):

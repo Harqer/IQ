@@ -26,8 +26,16 @@ elif TARGET=='cpu_int8':
         event('cpu.recurrent_smoke',**smoke_mamba(model,parallel_prefill,CPUMamba3State,LAYERS))
         tokens=tokenizer.encode(PROMPT,add_special_tokens=True)
         cap=len(tokens)+MAX_NEW_TOKENS
+        from iq_runtime.config import resolve_inference_context
         cpu_trained_context=trained_context(manifest['step'])
-        if not tokens or cap>min(SETTINGS.cpu_context_limit,cpu_trained_context): raise ValueError('CPU fallback context cap exceeded')
+        cpu_positional_limit=min(b.mixer.core.config.max_position_embeddings for b in model.blocks if b.i in LAYERS)
+        cpu_window=resolve_inference_context(trained_tokens=cpu_trained_context,
+            positional_limit=min(SETTINGS.cpu_context_limit,cpu_positional_limit),
+            prompt_tokens=len(tokens),new_tokens=MAX_NEW_TOKENS,
+            requested_window=SETTINGS.inference_context_window)
+        event('cpu.inference.context',trained_tokens=cpu_trained_context,
+              positional_limit=cpu_positional_limit,resource_limit=SETTINGS.cpu_context_limit,
+              selected_window=cpu_window,request_tokens=cap,quality_qualified=False)
         session=IQSession(model,cap,device,dtype,parallel_prefill,CPUMamba3State,LAYERS)
         generated=[]
         try:
