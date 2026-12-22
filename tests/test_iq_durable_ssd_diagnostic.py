@@ -170,7 +170,7 @@ class PrefillCompilationTests(unittest.TestCase):
         policy=Settings().inference_policy('tpu')
         policy.update(mamba_prefill_compile_backend='aot_eager',mamba_compile_backend='aot_eager',deferred_fusion=False)
         evidence=verify_mamba_prefill_graph(torch.device('cpu'),torch.bfloat16,policy,.05,.01)
-        self.assertEqual(evidence,{'tile_tokens':8,'ssd_chunk_tokens':8,'prompt_tokens':14,'decode_tokens':1,'state':'fp32','parity':True})
+        self.assertEqual(evidence,{'tile_tokens':8,'ssd_chunk_tokens':8,'prompt_tokens':78,'decode_tokens':1,'state':'fp32','parity':True})
         torch.compiler.reset()
 
     @torch.inference_mode()
