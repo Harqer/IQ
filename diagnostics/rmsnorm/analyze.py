@@ -23,6 +23,10 @@ def native_fp32(x, w=None, *, eps=1e-5):
                           None if w is None else w.float(), eps=eps)
 
 
+def fp32_norm(x, w=None, *, eps=1e-5):
+    return native_fp32(x, w, eps=eps).to(x.dtype)
+
+
 def native_fp64(x, w=None, *, eps=1e-5):
     with torch.autocast(device_type=x.device.type, enabled=False):
         return F.rms_norm(x.double(), (x.shape[-1],),
@@ -149,7 +153,7 @@ def main():
     p.add_argument("--target", choices=["cpu", "tpu"], required=True)
     p.add_argument("--threads", type=int, default=1)
     p.add_argument("--gate", choices=["precision", "bc", "residual", "mamba", "csa", "hca"])
-    p.add_argument("--precision", choices=["fp32", "fp64", "fp64_rne"], default="fp32")
+    p.add_argument("--precision", choices=["fp32", "fp64", "fp64_rne", "production"], default="fp32")
     args = p.parse_args()
     torch.set_num_threads(args.threads)
 
@@ -180,7 +184,7 @@ def main():
     if args.gate is not None:
         run_gate(args.gate, device, args.target)
         return
-    if args.precision != "fp32":
+    if args.precision in ("fp64", "fp64_rne"):
         # Metadata alone does not prove the backend retains 53 significant bits.
         v = torch.tensor([1.0 + 2.0**-40], dtype=torch.float64, device="cpu")
         observed = (v.to(device) - 1.0).cpu()
@@ -218,12 +222,13 @@ def main():
                 ww = None if w is None else w.to(device)
                 with torch.autocast(device_type=device.type, dtype=x.dtype,
                                     enabled=device.type == "tpu"):
-                    if args.precision != "fp32":
+                    if args.precision in ("fp64", "fp64_rne"):
                         fp = route(native_fp64)(xx, ww, eps=eps).cpu()
                         actual = route(fp64_rne_norm if args.precision == 'fp64_rne' else fp64_norm)(xx, ww, eps=eps).cpu()
                     else:
                         fp = route(native_fp32)(xx, ww, eps=eps).cpu()
-                        actual = route(rms_norm_fp32)(xx, ww, eps=eps).cpu()
+                        actual = (route(rms_norm_fp32)(xx, ww, eps=eps) if args.precision == "production"
+                                  else route(fp32_norm)(xx, ww, eps=eps)).cpu()
                     host_cast = fp.to(x.dtype)
                     isolated_cast = route(materialized_cast)(fp.to(device), x.dtype).cpu()
             if args.target == "tpu":

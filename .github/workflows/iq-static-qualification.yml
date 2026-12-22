@@ -31,7 +31,7 @@ jobs:
         run: python -m pyflakes diagnostics/rmsnorm
       - name: Ruff committed implementation
         if: always()
-        run: python -m ruff check --select F,E9 iq_model/norm.py iq_model/position.py iq_model/state/mamba3_cpu.py iq_runtime/model.py iq_runtime/qualification.py tests/test_iq_durable_ssd_boundary.py
+        run: python -m ruff check --select F,E9 iq_model/norm.py iq_model/position.py iq_model/state/mamba3_cpu.py iq_runtime/model.py iq_runtime/qualification.py tests/test_iq_durable_ssd_boundary.py tests/test_iq_durable_residual_norm.py tests/test_iq_durable_ssd_diagnostic.py
       - name: Pyflakes committed implementation
         if: always()
         run: python -m pyflakes iq_model/norm.py iq_model/position.py iq_model/state/mamba3_cpu.py iq_runtime/model.py iq_runtime/qualification.py tests/test_iq_durable_ssd_boundary.py
@@ -67,8 +67,16 @@ jobs:
           python -m pip install torch==${{ matrix.torch-version }} --index-url https://download.pytorch.org/whl/cpu
           python -m pip install -r requirements-model.txt psutil sentencepiece
           python -m pip check
-      - name: Exact rational oracle versus production FP32
-        run: python diagnostics/rmsnorm/analyze.py --target cpu --precision fp32
+      - name: Exact rational oracle versus corrected production RMSNorm
+        run: python diagnostics/rmsnorm/analyze.py --target cpu --precision production
+      - name: Original FP32 negative control (known mismatches)
+        if: always()
+        run: |
+          set +e
+          python diagnostics/rmsnorm/analyze.py --target cpu --precision fp32
+          status=$?
+          set -e
+          test "$status" -eq 1
       - name: Exhaustive actual tensor rounding and conversion gradient
         if: always()
         run: python diagnostics/rmsnorm/test_fp64_rounding.py

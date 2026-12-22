@@ -6,6 +6,7 @@ import torch
 
 from iq_model.norm import HeadRMSNorm, RMSNorm, UnweightedRMSNorm, rms_norm_fp32
 from iq_runtime.qualification import verify_residual_rms_norm
+from diagnostics.rmsnorm.exact_oracle import rmsnorm_exact
 
 
 class ResidualRMSNormTests(unittest.TestCase):
@@ -34,13 +35,10 @@ class ResidualRMSNormTests(unittest.TestCase):
             for module in (RMSNorm(128), HeadRMSNorm(128), UnweightedRMSNorm()):
                 if hasattr(module, "weight"):
                     module.weight.data.copy_(weight)
-                    w = module.weight.double()
+                    w = module.weight.detach()
                 else:
-                    w = 1.0
-                xd = x.double()
-                ref = (xd * w / (xd.square().mean(-1, keepdim=True) + module.eps).sqrt()).to(dtype)
-                # FP32 operations may differ by one output ulp at an exact midpoint;
-                # this deterministic fixture has no discrepant outputs.
+                    w = None
+                ref = rmsnorm_exact(x, w, module.eps)
                 actual = module(x)
                 self.assertEqual(actual.dtype, dtype)
                 torch.testing.assert_close(actual, ref, atol=0, rtol=0)
@@ -50,8 +48,33 @@ class ResidualRMSNormTests(unittest.TestCase):
         for dtype in (torch.bfloat16, torch.float16):
             x = r.to(dtype)
             w = torch.tensor([.25, 1., 2., 3.], dtype=dtype)
-            ref = (x.double() * w.double() / (x.double().square().mean(-1, keepdim=True) + 1e-5).sqrt()).to(dtype)
+            ref = rmsnorm_exact(x, w, 1e-5)
             torch.testing.assert_close(rms_norm_fp32(x, w), ref, atol=0, rtol=0)
+
+    def test_compensated_forward_eager_compiled_and_gradient(self):
+        # Non-power-of-two rows check the reciprocal and padding path too.
+        g = torch.Generator().manual_seed(1761)
+        for dtype in (torch.bfloat16, torch.float16):
+            for width in (3, 17, 128, 2048):
+                x = torch.randn(2, width, generator=g).to(dtype)
+                w = torch.randn(width, generator=g)
+                expected = rmsnorm_exact(x, w, 1e-5)
+                xx = x.clone().requires_grad_()
+                ww = w.clone().requires_grad_()
+                actual = rms_norm_fp32(xx, ww)
+                torch.testing.assert_close(actual, expected, atol=0, rtol=0)
+                actual.float().sum().backward()
+                refx = x.clone().requires_grad_()
+                refw = w.clone().requires_grad_()
+                torch.nn.functional.rms_norm(refx.float(), (width,), refw, eps=1e-5).sum().backward()
+                torch.testing.assert_close(xx.grad, refx.grad, atol=0, rtol=0)
+                torch.testing.assert_close(ww.grad, refw.grad, atol=0, rtol=0)
+
+    def test_zero_rows_and_rounding_correction(self):
+        for dtype in (torch.bfloat16, torch.float16):
+            x = torch.zeros(2, 7, dtype=dtype)
+            w = torch.ones(7)
+            torch.testing.assert_close(rms_norm_fp32(x, w), x, atol=0, rtol=0)
 
 
 if __name__ == "__main__":

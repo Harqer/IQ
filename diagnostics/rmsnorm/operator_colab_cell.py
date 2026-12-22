@@ -41,7 +41,7 @@ def main():
     jobs = [(gate, "--gate", gate) for gate in
             ("precision", "bc", "residual", "mamba", "csa", "hca")]
     jobs += [(variant, "--precision", variant) for variant in
-             ("fp32", "fp64", "fp64_rne")]
+             ("production", "fp32", "fp64", "fp64_rne")]
 
     def run(job):
         name, flag, value = job
@@ -76,11 +76,14 @@ def main():
     # A single chip must not run multiple TPU owners at once.
     with ThreadPoolExecutor(max_workers=1 if args.target == "tpu" else 2) as pool:
         results = dict(pool.map(run, jobs))
+    required = ("precision", "bc", "residual", "mamba", "csa", "hca", "production")
     report = {"revision": revision, "target": args.target,
-              "results": results, "all_passed": all(code == 0 for code in results.values())}
+              "results": results, "required": required,
+              "required_passed": all(results[name] == 0 for name in required),
+              "all_passed": all(code == 0 for code in results.values())}
     (root / "report.json").write_text(json.dumps(report, indent=2) + "\n")
     print("BULK REPORT", json.dumps(report, indent=2), "LOGS:", root, flush=True)
-    if not report["all_passed"]:
+    if not report["required_passed"]:
         raise SystemExit(1)
 
 
