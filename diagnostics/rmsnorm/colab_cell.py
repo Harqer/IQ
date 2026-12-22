@@ -223,6 +223,8 @@ with log.open("w") as f:
         cwd=repo, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
         text=True, bufsize=1
     )
+    if p.stdout is None:
+        raise RuntimeError("Diagnostic subprocess stdout unavailable")
     for line in p.stdout:
         f.write(line)
         f.flush()
