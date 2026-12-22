@@ -4,6 +4,7 @@ No model weights, new learned parameters, or hosted inference dependencies.
 """
 import torch
 import functools, math
+from typing import Callable
 from torch.nn import functional as F
 from .backend import precision_scope, eager_scope, compile_inference_graph
 from iq_model.norm import rms_norm_fp32
@@ -245,6 +246,7 @@ class CompressorCache:
         if tail>=self.rate or (pending_k is not None and (pending_k.shape!=pending_g.shape or pending_k.dtype!=self.pool.dtype)):
             raise ValueError('invalid pending projections')
         if self.overlap and count:
+            assert self.prev_k is not None and self.prev_g is not None
             if previous_k is None or previous_g is None:
                 raise ValueError('missing overlap boundary')
             self.prev_k.copy_(previous_k)
@@ -275,6 +277,7 @@ class CompressorCache:
             kfull = k[:, :n*r].reshape(1,n,r,-1)
             gfull = g[:, :n*r].reshape_as(kfull) + bias.float()
             if self.overlap:
+                assert self.prev_k is not None and self.prev_g is not None
                 k0,k1 = kfull.split(d,-1); g0,g1 = gfull.split(d,-1)
                 kk = torch.cat((torch.cat((self.prev_k[:,None], k0[:,:-1]),1),k1),2)
                 gg = torch.cat((torch.cat((self.prev_g[:,None], g0[:,:-1]),1),g1),2)
@@ -298,6 +301,7 @@ class CompressorCache:
         if emit:
             k=self.pending_k; g=self.pending_g+bias.float()
             if self.overlap:
+                assert self.prev_k is not None and self.prev_g is not None
                 k0,k1=k.split(d,-1); g0,g1=g.split(d,-1)
                 kk=torch.cat((self.prev_k,k1),1); gg=torch.cat((self.prev_g,g1),1)
                 self.prev_k.copy_(k0); self.prev_g.copy_(g0)
@@ -358,6 +362,7 @@ class AttentionCache:
             keys=torch.cat((self.local.index_select(1,lp%self.window),local),1) if self.pos else local
             keypos=torch.cat((lp,p))
         if self.csa is not None:
+            assert self.index is not None
             self.csa.append(c.compressor_kv_proj(x),c.compressor_gate_proj(x),c.compressor_position_bias,c.compressor_kv_norm,m.rope)
             self.index.append(c.index_kv_proj(x),c.index_gate_proj(x),c.index_position_bias,c.index_kv_norm,m.rope)
             assert self.csa.count==self.index.count==(self.pos+t)//z.csa_compress_rate
@@ -369,20 +374,22 @@ class AttentionCache:
         if self.csa is None:
             selected=local[:,None,:0].expand(b,t,0,z.head_dim)
             valid=torch.zeros((b,t,0),device=x.device,dtype=torch.bool)
-        elif self.index.count>z.index_topk:
-            ik=self.index.values()
-            iq=m.rope(c.index_q_proj(qr).reshape(b,t,z.index_n_heads,z.index_head_dim),p)
-            iw=c.index_weight_proj(x).float()*z.index_n_heads**-0.5
-            scores=F.relu(fp32_einsum('bqhd,bkd->bqhk',iq,ik))*z.index_head_dim**-0.5
-            allowed=torch.arange(self.index.count,device=x.device)[None,:]<(p[:,None]+1)//z.csa_compress_rate
-            scores=(scores*iw.unsqueeze(-1)).sum(2).masked_fill(~allowed[None],-torch.inf)
-            top=stable_topk(scores,z.index_topk)
-            valid=top<(p[None,:,None]+1)//z.csa_compress_rate
-            selected=self.csa.values()[torch.arange(b,device=x.device)[:,None,None],top]
         else:
-            selected=self.csa.values()[:,None].expand(b,t,-1,-1)
-            valid=(torch.arange(self.csa.count,device=x.device)[None,None,:]<(p[None,:,None]+1)//z.csa_compress_rate)
-        lm=None if decode else ((keypos[None,:]<=p[:,None])&(keypos[None,:]>p[:,None]-self.window))[None,:,None,:]
+            assert self.index is not None
+            if self.index.count>z.index_topk:
+                ik=self.index.values()
+                iq=m.rope(c.index_q_proj(qr).reshape(b,t,z.index_n_heads,z.index_head_dim),p)
+                iw=c.index_weight_proj(x).float()*z.index_n_heads**-0.5
+                scores=F.relu(fp32_einsum('bqhd,bkd->bqhk',iq,ik))*z.index_head_dim**-0.5
+                allowed=torch.arange(self.index.count,device=x.device)[None,:]<(p[:,None]+1)//z.csa_compress_rate
+                scores=(scores*iw.unsqueeze(-1)).sum(2).masked_fill(~allowed[None],-torch.inf)
+                top=stable_topk(scores,z.index_topk)
+                valid=top<(p[None,:,None]+1)//z.csa_compress_rate
+                selected=self.csa.values()[torch.arange(b,device=x.device)[:,None,None],top]
+            else:
+                selected=self.csa.values()[:,None].expand(b,t,-1,-1)
+                valid=(torch.arange(self.csa.count,device=x.device)[None,None,:]<(p[None,:,None]+1)//z.csa_compress_rate)
+        lm=None if keypos is None else ((keypos[None,:]<=p[:,None])&(keypos[None,:]>p[:,None]-self.window))[None,:,None,:]
         hm=torch.arange(hca.shape[1],device=x.device)[None,:]<(p[:,None]+1)//z.hca_compress_rate
         y=fused_attention_values(q,keys,selected,hca,lm,valid[:,:,None,:],hm[None,:,None,:],c.sinks,c.scale)
         y=c.output(m.rope(y,p,inverse=True).reshape(b*t,z.num_attention_heads,z.head_dim)).reshape(b,t,-1)
@@ -403,6 +410,7 @@ class AttentionCache:
         q=m.rope(q,p); local=m.rope(c.kv_norm(c.kv_proj(x)),p)
         self.local.index_copy_(1,p%self.window,local)
         if self.csa is not None:
+            assert self.index is not None
             self.csa.static_append(c.compressor_kv_proj(x),c.compressor_gate_proj(x),c.compressor_position_bias,c.compressor_kv_norm,m.rope,p,emit_csa)
             self.index.static_append(c.index_kv_proj(x),c.index_gate_proj(x),c.index_position_bias,c.index_kv_norm,m.rope,p,emit_csa)
         if self.hca is not None:
@@ -413,6 +421,7 @@ class AttentionCache:
             selected=local[:,None,:0]
             valid=torch.zeros((1,1,0),device=x.device,dtype=torch.bool)
         else:
+            assert self.index is not None
             ik=self.index.pool
             allowed=torch.arange(ik.shape[1],device=x.device)<(p+1)//z.csa_compress_rate
             if ik.shape[1]>z.index_topk:
@@ -457,7 +466,7 @@ def cache_budget(model, capacity, dtype, attention_layers):
             z = b.mixer.core.config
             total += z.sliding_window*z.head_dim*size
             mode=b.mixer.mode
-            geometry=[]
+            geometry: list[tuple[int,int,bool]]=[]
             if mode!='hca': geometry.extend(((z.csa_compress_rate,z.head_dim,True),(z.csa_compress_rate,z.index_head_dim,True)))
             if mode!='csa': geometry.append((z.hca_compress_rate,z.head_dim,False))
             for rate,dim,overlap in geometry:
@@ -514,7 +523,7 @@ class IQSession:
         self.ssd_chunk_tokens=8 if packed else ssd_chunk_tokens
         self.mamba_steps={}
         self.attention_decode=compile_inference_graph(dense_attention_decode,compile_backend) if static_decode and compile_backend is not None else None
-        self.mamba_decode=dense_mamba_decode
+        self.mamba_decode: Callable[..., torch.Tensor] | None=dense_mamba_decode
         if mamba_compile_backend is not None and not packed:
             self.mamba_decode=functools.partial(dense_mamba_decode,
                 feature_graph=compile_inference_graph(dense_mamba_decode_features,mamba_compile_backend),
@@ -567,6 +576,7 @@ class IQSession:
                     state=self.states[b.i]
                     if prefill_observer is not None: residual=x
                     if b.i not in self.attention_layers and self.pos and len(ids)==1 and not packed:
+                        assert self.mamba_decode is not None
                         x=self.mamba_decode(b,x,state,self.mamba_steps[b.i],self.dtype)
                         if self.trace:
                             if check_finite and not torch.isfinite(x).all().item(): raise FloatingPointError(f'nonfinite block {b.i}')
