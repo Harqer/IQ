@@ -1,0 +1,44 @@
+name: IQ durable inference CPU regression
+on:
+  pull_request:
+    paths:
+      - 'iq_runtime/**'
+      - 'iq_model/**'
+      - 'experiments/mamba3-csa-hca/runtime/**'
+      - 'experiments/mamba3-csa-hca/iq_inference_tpu.ipynb'
+      - 'tests/test_iq_durable*.py'
+      - 'tests/test_iq_alternating*.py'
+      - 'tests/test_iq_inference_checkpoint.py'
+      - '.github/workflows/iq-durable-inference.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  cpu-regressions:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      OMP_NUM_THREADS: '1'
+      MKL_NUM_THREADS: '1'
+      PYTHONPATH: '.:tests'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install runtime-compatible CPU dependencies
+        run: |
+          python -m pip install torch==2.13.0 --index-url https://download.pytorch.org/whl/cpu
+          python -m pip install huggingface_hub==1.26.1 transformers==5.17.0 hf-xet safetensors numpy sentencepiece psutil ruff
+          python -m pip check
+      - name: Syntax and undefined names
+        run: |
+          python -m compileall -q iq_runtime iq_model experiments/mamba3-csa-hca/runtime
+          python -m ruff check --select F821,F822,F823 iq_runtime iq_model
+      - name: Checkpoint and numerical CPU regressions
+        run: |
+          python -m unittest discover -s tests -p 'test_iq_durable*.py'
+          python -m unittest discover -s tests -p 'test_iq_alternating*.py'
+          python -m unittest discover -s tests -p 'test_iq_inference_checkpoint.py'
+          python -m unittest discover -s tests -p 'test_compressed*.py'
+          python -m unittest discover -s tests -p 'test_iq_checkpoint_quality.py'

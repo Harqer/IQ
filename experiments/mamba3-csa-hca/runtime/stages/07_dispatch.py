@@ -10,7 +10,10 @@ if SETTINGS.mode=='train':
         from iq_runtime import training
         from iq_runtime.checkpoint import local_writer_lock
         with local_writer_lock(BASE/'training.lock'):
-            opt=training.restore_optimizer(model,state,device)
+            if legacy_cursor_verified:
+                opt=training.fresh_recalibration_optimizer(model,state,device)
+            else:
+                opt=training.restore_optimizer(model,state,device)
             data=training.Data(tokenizer,state,manifest['step'])
             data.qualify_legacy_cursor(state,manifest['step'],event)
             result=training.run_training(model,opt,data,state,manifest,device,dtype,SETTINGS,event,acc=acc,checkpoint_bytes=checkpoint_path.stat().st_size)

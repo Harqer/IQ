@@ -12,7 +12,7 @@ def backend_candidates(settings, tpu, gpu):
     available={'tpu':tpu,'cuda':gpu,'cpu_int8':settings.mode=='inference' and settings.allow_cpu_int8}
     order=('tpu','cuda','cpu_int8') if settings.backend=='auto' else (settings.backend,)
     candidates=[x for x in order if available[x]]
-    if not candidates: raise RuntimeError('No requested usable backend attached. CPU training is forbidden; change Colab runtime type.')
+    if not candidates: raise RuntimeError('No requested usable backend attached. '+('CPU training is forbidden; ' if settings.mode=='train' else '')+'Change Colab runtime type.')
     return candidates
 
 def choose_backend(settings,tpu,gpu):

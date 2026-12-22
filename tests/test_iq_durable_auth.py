@@ -34,7 +34,7 @@ class AuthenticationStageTests(unittest.TestCase):
             constants.HF_TOKEN_PATH = str(token)
             store = Mock(); store.latest.return_value = None
             events = Mock(); begin = Mock(); finish = Mock(); login = Mock()
-            ns = dict(SETTINGS=Settings(backend='tpu'), TARGET='tpu', WORK=work,
+            ns = dict(SETTINGS=Settings(backend='tpu',persist_inference=True,persist_compiler_cache=True), TARGET='tpu', WORK=work,
                       ARTIFACTS=artifacts, RUN_ID='fixture', REV='fixture-revision',
                       MODULE_HASHES={}, NOTEBOOK_EXECUTION_HASH='fixture-code',
                       BUCKET=BUCKET, DURABLE=None, Path=Path, os=os, sys=sys,
@@ -64,6 +64,21 @@ class AuthenticationStageTests(unittest.TestCase):
                 store.latest.assert_not_called();store.fetch.assert_not_called()
                 self.assertEqual(local.read_bytes(),b'local-cache')
                 events.assert_any_call('compiler.cache.local_reuse',key=key)
+
+    def test_read_only_inference_never_constructs_writer(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root=Path(directory); token=root/'token'; token.write_text('fixture-token')
+            api=Mock();api.whoami.return_value={'name':'syndicatewaah'};api.list_bucket_tree.return_value=[]
+            hf=types.ModuleType('huggingface_hub');hf.HfApi=Mock(return_value=api);hf.get_token=Mock()
+            constants=types.ModuleType('huggingface_hub.constants');constants.HF_TOKEN_PATH=str(token)
+            ns=dict(SETTINGS=Settings(backend='tpu'),TARGET='tpu',WORK=root,ARTIFACTS=root,RUN_ID='fixture',BUCKET=BUCKET,DURABLE=None,
+                    Path=Path,os=os,sys=sys,subprocess=subprocess,event=Mock(),status=Mock(),begin_cell=Mock(),finish_cell=Mock(),cmd=Mock(),stage=lambda _:contextlib.nullcontext(),redact=str)
+            with patch.dict(sys.modules,{'huggingface_hub':hf,'huggingface_hub.constants':constants}),patch('iq_runtime.persistence.DurableStore') as writer:
+                exec(compile(STAGE.read_bytes(),str(STAGE),'exec'),ns)
+                writer.assert_not_called()
+                self.assertIsNone(ns['DURABLE'])
+                api.batch_bucket_files.assert_not_called()
+                ns['cmd'].assert_not_called()
 
 
 if __name__ == '__main__':

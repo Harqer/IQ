@@ -6,7 +6,7 @@ from iq_runtime.backend import precision_probe
 from iq_runtime.config import Settings
 from iq_runtime.cache import IQSession
 from iq_runtime.qualification import qualify_decode_block
-from iq_durable_fixture import ctx, mixer
+from tests.iq_durable_fixture import ctx, mixer
 from torch import nn
 
 

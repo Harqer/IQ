@@ -9,8 +9,8 @@ from iq_model.norm import rms_norm_fp32
 def _clone_cache(state):
     clone=copy.copy(state)
     clone.local=state.local.clone()
-    for name in ('csa','index','hca'):
-        src=getattr(state,name); dst=copy.copy(src)
+    for name,src in state.compressors():
+        dst=copy.copy(src)
         for key,tensor in vars(src).items():
             if torch.is_tensor(tensor): setattr(dst,key,tensor.clone())
         setattr(clone,name,dst)
@@ -40,7 +40,7 @@ def qualify_decode_block(session,block,residual,check):
         a,b=_clone_cache(state),_clone_cache(state)
         if session.static_decode:
             p=torch.tensor([state.pos],device=session.device,dtype=torch.long)
-            ec=(state.pos+1)%state.csa.rate==0; eh=(state.pos+1)%state.hca.rate==0
+            ec,eh=state.emits()
             eager=dense_attention_decode(block,residual,a,p,ec,eh,session.dtype)
             production=(session.attention_decode or dense_attention_decode)(block,residual,b,p,ec,eh,session.dtype)
             a.advance(); b.advance()
@@ -51,8 +51,8 @@ def qualify_decode_block(session,block,residual,check):
             production=residual_mlp(block,residual+b.forward(block.mixer,norm).float(),session.dtype)
         check(label+'_output',production,eager)
         check(label+'_local',b.local,a.local)
-        for name in ('csa','index','hca'):
-            ca,cb=getattr(a,name),getattr(b,name)
+        for name,ca in a.compressors():
+            cb=getattr(b,name)
             for key,tensor in vars(ca).items():
                 if torch.is_tensor(tensor):
                     _compare_cache_tensor(label+'_'+name+'_'+key,getattr(cb,key),tensor,check)

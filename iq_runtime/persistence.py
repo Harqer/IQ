@@ -6,7 +6,7 @@ from pathlib import Path, PurePosixPath
 from .config import BUCKET
 from .checkpoint import StorageBudget
 
-PREFIX='iq-inference-v1'
+PREFIX='iq-inference-v2-alternating'
 HEX=re.compile(r'[0-9a-f]{64}')
 KINDS={'qualification','qualification_phase','session','progress','compiler','evidence'}
 
@@ -89,8 +89,7 @@ def slots(session):
     for layer,state in sorted(session.states.items()):
         if isinstance(state,AttentionCache):
             yield f'{layer}.local',state.local
-            for name in ('csa','index','hca'):
-                comp=getattr(state,name)
+            for name,comp in state.compressors():
                 for field in ('pool','pending_k','pending_g','prev_k','prev_g'):
                     v=getattr(comp,field)
                     if v is not None: yield f'{layer}.{name}.{field}',v
@@ -103,7 +102,7 @@ def save_session(session,ids,generated,records,key,path):
     from .cache import AttentionCache
     for state in session.states.values():
         if isinstance(state,AttentionCache):
-            if state.pos!=session.pos or any((c.count,c.tail)!=divmod(session.pos,c.rate) for c in (state.csa,state.index,state.hca)): raise ValueError('attention cache position mismatch')
+            if state.pos!=session.pos or any((c.count,c.tail)!=divmod(session.pos,c.rate) for _,c in state.compressors()): raise ValueError('attention cache position mismatch')
     data={'schema':1,'key':key,'position':session.pos,'capacity':session.capacity,'generated':list(generated),'records':list(records),'tensors':{k:v.detach().to('cpu',copy=True) for k,v in slots(session)}}
     torch.save(data,path)
 
@@ -132,7 +131,7 @@ def restore_session(session,data):
             for s in session.states.values():
                 if isinstance(s,AttentionCache):
                     s.pos=pos
-                    for c in (s.csa,s.index,s.hca): c.count,c.tail=divmod(pos,c.rate)
+                    for _,c in s.compressors(): c.count,c.tail=divmod(pos,c.rate)
             session.pos=pos
     except BaseException:
         session.close(); raise

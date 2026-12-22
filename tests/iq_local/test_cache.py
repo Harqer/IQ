@@ -76,15 +76,19 @@ def test_rehydration_across_restart(tmp_path: Path):
     assert restarted.path_for("int4/f2.safetensors").exists()
 
 
-def test_commit_raises_on_aliased_path(tmp_path: Path):
+def test_distinct_keys_survive_restart(tmp_path: Path):
     cache = LocalCache(tmp_path / "store", budget_bytes=1 << 20)
     first = tmp_path / "one.bin"
     first.write_bytes(b"x" * 100)
     cache.commit("a_b", first)
     second = tmp_path / "two.bin"
     second.write_bytes(b"x" * 50)
-    with pytest.raises(ValueError):
-        cache.commit("a/b", second)
+    cache.commit("a/b",second)
+    restarted=LocalCache(cache.root,budget_bytes=1<<20)
+    assert restarted.path_for("a_b").read_bytes()==b"x"*100
+    assert restarted.path_for("a/b").read_bytes()==b"x"*50
+    assert restarted.contains("a_b") and restarted.contains("a/b")
+    assert restarted.usage()==(150,2)
 
 
 def test_checkpoint_cache_is_scoped_by_bucket_and_run(tmp_path: Path):
@@ -96,3 +100,16 @@ def test_checkpoint_cache_is_scoped_by_bucket_and_run(tmp_path: Path):
     (first / "sentinel").write_bytes(b"checkpoint-one")
     second = checkpoint_cache_root(tmp_path, "owner/a", "runs/second")
     assert not (second / "sentinel").exists()
+
+
+def test_rejects_oversize_and_pinned_budget_without_mutation(tmp_path):
+    cache=LocalCache(tmp_path/'store',budget_bytes=10)
+    f=tmp_path/'input'; f.write_bytes(b'12345678');cache.commit('stage_1/expert/file',f)
+    cache.pin('stage_1/expert/file')
+    for payload in (b'abc',b'a'*11):
+        f.write_bytes(payload)
+        with pytest.raises(CacheDiskFullError): cache.commit('next',f)
+        assert f.exists() and cache.usage()==(8,1)
+    restarted=LocalCache(cache.root,budget_bytes=10)
+    assert restarted.contains('stage_1/expert/file')
+    assert restarted.path_for('stage_1/expert/file').read_bytes()==b'12345678'

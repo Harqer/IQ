@@ -35,7 +35,7 @@ if SETTINGS.mode=='inference' and TARGET!='cpu_int8':
         work=0
         for b in model.blocks:
             if b.i in attention_layers:
-                z=b.mixer.core.config; k=capacity//z.csa_compress_rate; h=capacity//z.hca_compress_rate; q=min(128,capacity)
+                z=b.mixer.core.config; k=capacity//z.csa_compress_rate if b.mixer.mode!='hca' else 0; h=capacity//z.hca_compress_rate if b.mixer.mode!='csa' else 0; q=min(128,capacity)
                 work=max(work,4*(4*q*z.index_n_heads*k+4*q*z.num_attention_heads*(k+h+z.sliding_window)+2*q*min(k,z.index_topk)*z.head_dim+(min(capacity,z.sliding_window+q)+h+2*(z.sliding_window+min(k,z.index_topk)+h))*z.head_dim+q*z.num_attention_heads*z.head_dim+12*capacity*z.hidden_size))
             else:
                 c=b.mixer.config; tile=min(capacity,policy["prefill_tile_tokens"]); scan=min(tile,policy["ssd_chunk_tokens"])
@@ -245,7 +245,7 @@ if SETTINGS.mode=='inference' and TARGET!='cpu_int8':
                     check_close(f'attention_{b.i}_original_policy',expected,original)
                     del original
                     if TARGET=='tpu':
-                        cpu_m=type(m)(z).to('cpu',dtype=torch.float32)
+                        cpu_m=type(m)(z,m.mode).to('cpu',dtype=torch.float32)
                         cpu_m.load_state_dict({k:v.detach().cpu().float() for k,v in m.state_dict().items()},strict=True); cpu_m.eval()
                         cpu_expected,_=cpu_m(x.cpu().float(),q.cpu(),target.cpu(),retrieval.cpu())
                         check_close(f'attention_{b.i}_cpu_fp32',expected.cpu(),cpu_expected)
@@ -257,7 +257,7 @@ if SETTINGS.mode=='inference' and TARGET!='cpu_int8':
                         for piece in x[:,-2:].split(1,dim=1): out.append(cache.decode(m,piece) if TARGET=="tpu" or policy["compile_backend"] is not None else cache.forward(m,piece))
                         check_close(f'attention_{b.i}_{tag}',torch.cat(out,1),expected)
                         assert cache.bytes()==before and cache.pos==length
-                        assert cache.csa.count==length//z.csa_compress_rate and cache.hca.count==length//z.hca_compress_rate
+                        assert all(comp.count==length//comp.rate for _,comp in cache.compressors())
                         # Causality: compare an early prefix against its outputs in the full sequence.
                         shorter=min(length-1,z.csa_compress_rate+1)
                         partial=AttentionCache(m,length,device,dtype)
@@ -266,7 +266,7 @@ if SETTINGS.mode=='inference' and TARGET!='cpu_int8':
                     check_boundary('boundary')
                     # Exercise active sparse selection without exceeding the checkpoint's trained context.
                     # Temporary fixture config only; restore original config even if a test fails.
-                    if length//z.csa_compress_rate>2:
+                    if m.mode!='hca' and length//z.csa_compress_rate>2:
                         try:
                             m.core.config=dataclasses.replace(z,index_topk=2)
                             check_boundary('forced_sparse_top2')

@@ -51,9 +51,15 @@ class IQRun:
 
 
 def main(argv=None):
-    """TPU-only Colab entry point; the notebook kernel never imports the backend."""
+    """Read-only inference by default; backend is initialized only in this process."""
     import argparse
-    parser=argparse.ArgumentParser(description="IQ durable TPU inference")
+    parser=argparse.ArgumentParser(description="IQ checkpoint-compatible inference")
+    parser.add_argument('--checkpoint-schema',type=int,choices=(10,11),default=11)
+    parser.add_argument('--backend',choices=('auto','tpu','cuda'),default='auto')
+    parser.add_argument('--persist-inference',action='store_true')
+    parser.add_argument('--resume-inference',action='store_true')
+    parser.add_argument('--persist-compiler-cache',action='store_true')
+    parser.add_argument('--profile-accelerator',action='store_true')
     parser.add_argument('--prompt',default='The capital of France is')
     parser.add_argument('--max-new-tokens',type=int,default=32)
     args=parser.parse_args(argv)
@@ -62,7 +68,10 @@ def main(argv=None):
     sys.dont_write_bytecode=True
     sys.path.insert(0,str(ROOT))
     from iq_runtime.config import Settings
-    run=IQRun(Settings(mode='inference',backend='tpu',allow_cpu_int8=False,
+    run=IQRun(Settings(mode='inference',backend=args.backend,allow_cpu_int8=False,
+                       inference_checkpoint_schema=args.checkpoint_schema,
+                       persist_inference=args.persist_inference,resume_inference=args.resume_inference,
+                       persist_compiler_cache=args.persist_compiler_cache,profile_accelerator=args.profile_accelerator,
                        prompt=args.prompt,max_new_tokens=args.max_new_tokens))
     print('SOURCE VERIFIED:',run.revision,flush=True)
     run.initialize()

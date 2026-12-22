@@ -76,7 +76,7 @@ class StreamingWeightProvider:
         return path
 
     def _fetch_shard(self, filename: str, key: str) -> Path:
-        tmp = self.cache.path_for(_STAGING_TMP)
+        tmp = self.cache.staging_path(_STAGING_TMP)
         if tmp.exists():
             tmp.unlink()
         try:
@@ -174,7 +174,7 @@ class StreamingWeightProvider:
     def _acquire_expert(
         self, stage: int, expert_idx: int, filename: str, int4_key: str
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        tmp = self.cache.path_for(_STAGING_TMP)
+        tmp = self.cache.staging_path(_STAGING_TMP)
         if tmp.exists():
             tmp.unlink()
         try:
@@ -192,7 +192,7 @@ class StreamingWeightProvider:
         for name, expert in packed.items():
             payload[f"{name}.packed"] = expert.packed
             payload[f"{name}.scales"] = expert.scales
-        staged = self.cache.path_for(_INT4_STAGING_TMP)
+        staged = self.cache.staging_path(_INT4_STAGING_TMP)
         try:
             save_file(payload, str(staged))
             self.cache.commit(int4_key, staged)
