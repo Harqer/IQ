@@ -95,6 +95,7 @@ class SSDBoundaryTests(unittest.TestCase):
                         )
                         self.assertTrue(all(bool(torch.isfinite(t).all()) for t in values))
                         loss = sum(t.float().square().mean() for t in values)
+                        assert isinstance(loss, torch.Tensor)
                         grad, = torch.autograd.grad(loss, x)
                         self.assertTrue(bool(torch.isfinite(grad).all()))
                         self.assertTrue(bool(torch.count_nonzero(grad)))

@@ -115,6 +115,17 @@ probe_ref = probe.to(dtype)
 assert bits_equal(round_bits(probe), probe_ref), "CPU rounding probe failed"
 print("CPU ROUNDING PROBE PASS", flush=True)
 
+# Cloud TPU BF16 flushes subnormals to zero. Keep the normal-range
+# RNE midpoint gate bit-exact, and require zero for underflow separately.
+underflow = (probe != 0) & (probe_ref.abs() < torch.finfo(dtype).tiny)
+def device_probe_ok(actual):
+    actual = actual.cpu()
+    normal_ok = bits_equal(actual[~underflow], probe_ref[~underflow])
+    underflow_ok = bool((actual[underflow] == 0).all())
+    print("Normal-range RNE:", normal_ok,
+          "documented underflow-to-zero:", underflow_ok, flush=True)
+    return normal_ok and underflow_ok
+
 original = norm.rms_norm_fp32
 checks = {}
 for mode, deferred, backend in [
@@ -140,8 +151,8 @@ for mode, deferred, backend in [
                 native = path(cast_native)(probe.to(device)).cpu()
                 explicit = path(cast_explicit)(probe.to(device)).cpu()
                 print("Native conversion bit parity:",
-                      bits_equal(native, probe_ref), flush=True)
-                checks[mode + ".conversion"] = bits_equal(explicit, probe_ref)
+                      device_probe_ok(native), flush=True)
+                checks[mode + ".conversion"] = device_probe_ok(explicit)
                 print("Explicit conversion bit parity:",
                       checks[mode + ".conversion"], flush=True)
                 checks[mode + ".residual"] = residual_report(

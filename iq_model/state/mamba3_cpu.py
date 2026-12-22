@@ -316,6 +316,8 @@ class _RMSNormCPU(nn.Module):
     """CPU mirror of ops/triton/layernorm_gated.py RMSNorm (:415-437):
     ones-initialized weight, no bias, rms_norm_ref math."""
 
+    bias: nn.Parameter | None
+
     def __init__(
         self,
         hidden_size: int,

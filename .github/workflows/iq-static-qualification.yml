@@ -31,10 +31,10 @@ jobs:
         run: python -m pyflakes diagnostics/rmsnorm
       - name: Ruff committed implementation
         if: always()
-        run: python -m ruff check --select F,E9 iq_model/norm.py iq_model/state/mamba3_cpu.py iq_runtime/model.py iq_runtime/qualification.py tests/test_iq_durable_ssd_boundary.py
+        run: python -m ruff check --select F,E9 iq_model/norm.py iq_model/position.py iq_model/state/mamba3_cpu.py iq_runtime/model.py iq_runtime/qualification.py tests/test_iq_durable_ssd_boundary.py
       - name: Pyflakes committed implementation
         if: always()
-        run: python -m pyflakes iq_model/norm.py iq_model/state/mamba3_cpu.py iq_runtime/model.py iq_runtime/qualification.py tests/test_iq_durable_ssd_boundary.py
+        run: python -m pyflakes iq_model/norm.py iq_model/position.py iq_model/state/mamba3_cpu.py iq_runtime/model.py iq_runtime/qualification.py tests/test_iq_durable_ssd_boundary.py
       - name: Install pinned CPU PyTorch for type checking
         id: torch_deps
         if: always()
@@ -44,4 +44,34 @@ jobs:
         run: python -m mypy --check-untyped-defs --follow-imports=silent --ignore-missing-imports diagnostics/rmsnorm
       - name: Mypy committed implementation
         if: always() && steps.torch_deps.outcome == 'success'
-        run: python -m mypy --check-untyped-defs --follow-imports=silent --ignore-missing-imports iq_model/norm.py iq_model/state/mamba3_cpu.py iq_runtime/model.py iq_runtime/qualification.py tests/test_iq_durable_ssd_boundary.py
+        run: python -m mypy --check-untyped-defs --follow-imports=silent --ignore-missing-imports iq_model/norm.py iq_model/position.py iq_model/state/mamba3_cpu.py iq_runtime/model.py iq_runtime/qualification.py tests/test_iq_durable_ssd_boundary.py
+
+  root-cause:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        torch-version: ['2.13.0', '2.16.0']
+    env:
+      PYTHONPATH: '.:tests'
+      OMP_NUM_THREADS: '1'
+      MKL_NUM_THREADS: '1'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install version-matched CPU runtime
+        run: |
+          python -m pip install torch==${{ matrix.torch-version }} --index-url https://download.pytorch.org/whl/cpu
+          python -m pip install -r requirements-model.txt psutil sentencepiece
+          python -m pip check
+      - name: Exact rational oracle versus production FP32
+        run: python diagnostics/rmsnorm/analyze.py --target cpu --precision fp32
+      - name: Exact rational oracle versus FP64 arithmetic candidate
+        if: always()
+        run: python diagnostics/rmsnorm/analyze.py --target cpu --precision fp64
+      - name: Full independent CPU unit suite
+        if: always()
+        run: python -m unittest discover -s tests -t . -p 'test_*.py'

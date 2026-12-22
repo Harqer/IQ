@@ -5,6 +5,8 @@ from torch import nn
 
 
 class RotaryEmbedding(nn.Module):
+    inv_freq: torch.Tensor
+
     def __init__(
         self, dim: int, max_position_embeddings: int, base: float = 10000.0
     ) -> None:

@@ -252,6 +252,7 @@ class AttentionMixer(nn.Module):
         csa=local[:,:0]; hca=local[:,:0]
         aux=x.new_zeros(b,dtype=torch.float32)
         if self.mode!='hca':
+            assert c.index_q_proj is not None and c.index_weight_proj is not None
             csa=self.overlap_memory(x,c.compressor_kv_proj,c.compressor_gate_proj,c.compressor_position_bias,c.compressor_kv_norm,z.head_dim,r,pos,cache.csa if cache is not None else None)
             ik=self.overlap_memory(x,c.index_kv_proj,c.index_gate_proj,c.index_position_bias,c.index_kv_norm,z.index_head_dim,r,pos,cache.index if cache is not None else None)
             iq=self.rope(c.index_q_proj(qr).reshape(b,t,z.index_n_heads,z.index_head_dim),pos)
@@ -331,6 +332,12 @@ def build_model(state,device,dtype,*,target,token,artifact_path,mode='train'):
     assert 'backbone.embedding.weight' in base and 'backbone.norm_f.weight' in base
     acfg={int(k):v for k,v in cfg['attention_config'].items()}
     class Block(nn.Module):
+        norm_weight: torch.Tensor
+        norm2_weight: torch.Tensor
+        mlp_fc1_weight: torch.Tensor
+        mlp_fc2_weight: torch.Tensor
+        mixer: AttentionMixer | Mamba3CPU
+
         def __init__(self,i,base):
             super().__init__(); self.i=i; p=f'backbone.layers.{i-1}.'
             for k in ('norm.weight','norm2.weight','mlp.fc1.weight','mlp.fc2.weight'):
@@ -349,8 +356,10 @@ def build_model(state,device,dtype,*,target,token,artifact_path,mode='train'):
         def forward(self,res,query,target,retrieval):
             x=rms_norm_fp32(res.to(dtype),self.norm_weight,eps=1e-5)
             if self.i in LAYERS:
+                assert isinstance(self.mixer, AttentionMixer)
                 y,aux=self.mixer(x,query,target,retrieval)
             else:
+                assert isinstance(self.mixer, Mamba3CPU)
                 st=CPUMamba3State.create(x.shape[0],self.mixer.config,device=x.device,kv_dtype=x.dtype); ys=[]
                 # Projection and SSD are bounded to 8-token chunks, not a token-wise recurrence.
                 with torch.autocast(device_type=device.type,enabled=False):
@@ -361,6 +370,10 @@ def build_model(state,device,dtype,*,target,token,artifact_path,mode='train'):
             a,g=F.linear(z,self.mlp_fc1_weight).chunk(2,-1)
             return res+F.linear(a*F.silu(g),self.mlp_fc2_weight).float(),aux
     class Model(nn.Module):
+        embedding: torch.Tensor
+        final_norm: torch.Tensor
+        head: torch.Tensor
+
         def __init__(self,base):
             super().__init__(); self.blocks=nn.ModuleList([Block(i,base) for i in range(1,25)])
             self.vocab_size=fcfg['vocab_size']; self.hidden_size=fcfg['d_model']; self.packed_int8=packed
@@ -379,7 +392,13 @@ def build_model(state,device,dtype,*,target,token,artifact_path,mode='train'):
             return rms_norm_fp32(x.to(dtype),self.final_norm,eps=1e-5),aux/aux_layers
         def attention(self):
             from .training import cpu
-            return {str(i):cpu(self.blocks[i-1].mixer.state_dict()) for i in LAYERS}
+            result = {}
+            for i in LAYERS:
+                block = self.blocks[i-1]
+                assert isinstance(block, Block)
+                assert isinstance(block.mixer, AttentionMixer)
+                result[str(i)] = cpu(block.mixer.state_dict())
+            return result
     model=Model(base)
     if any(model.blocks[i-1].mixer.mode!=kind for i,kind in modes.items()): raise RuntimeError('Wrong attention schedule')
     if state['schema']==10 and sum(p.numel() for p in model.parameters() if p.requires_grad)!=48_973_920:
@@ -425,7 +444,8 @@ def original_attention_forward(self,x,query,target,retrieval):
                 else:
                     long_bank=memory.unsqueeze(0).expand(count,-1,-1)
                     long_valid=torch.arange(memory.shape[0],device=x.device)[None,:]<(p[:,None]+1)//z.hca_compress_rate
-                banks=(local_bank,long_bank); masks=(local_valid,long_valid)
+                banks: tuple[torch.Tensor, ...] = (local_bank,long_bank)
+                masks: tuple[torch.Tensor, ...] = (local_valid,long_valid)
                 if self.mode=='fused':
                     banks+= (hca.unsqueeze(0).expand(count,-1,-1),)
                     masks+= (torch.arange(hca.shape[0],device=x.device)[None,:]<(p[:,None]+1)//z.hca_compress_rate,)

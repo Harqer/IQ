@@ -198,8 +198,12 @@ def verify_mamba_prefill_graph(device,dtype,policy,atol,rtol):
     length=tile+max(1,tile-2)
     generator=torch.Generator(device='cpu').manual_seed(71)
     def weight(*shape): return (torch.randn(*shape,generator=generator)*.1).to(dtype)
+    class ProbeBlock(nn.Module):
+        i: int
+        mixer: Mamba3CPU
+
     with torch.random.fork_rng(devices=[]):
-        block=nn.Module(); block.i=1
+        block=ProbeBlock(); block.i=1
         block.mixer=Mamba3CPU(cfg,dtype=dtype,device='cpu')
         block.mixer.core.in_proj.weight.copy_(weight(*block.mixer.core.in_proj.weight.shape))
         block.mixer.core.out_proj.weight.copy_(weight(*block.mixer.core.out_proj.weight.shape))

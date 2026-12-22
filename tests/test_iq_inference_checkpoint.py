@@ -12,7 +12,7 @@ from iq_runtime.config import Settings, FUSED_PREFIX, PREFIX, ARCHITECTURE, SCHE
 from iq_runtime.checkpoint import select_inference_manifest
 from iq_runtime.model import AttentionMixer, checkpoint_attention_modes, original_attention_forward
 from iq_runtime.cache import AttentionCache
-from test_iq_alternating_attention import config, source
+from tests.test_iq_alternating_attention import config, source
 
 
 class InferenceCheckpointTests(unittest.TestCase):
