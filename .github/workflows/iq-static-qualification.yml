@@ -33,10 +33,10 @@ jobs:
         run: python -m pyflakes diagnostics/rmsnorm
       - name: Ruff committed implementation
         if: always()
-        run: python -m ruff check --select F,E9 iq_model/norm.py iq_model/position.py iq_model/state/mamba3_cpu.py iq_runtime/model.py iq_runtime/qualification.py iq_runtime/config.py tests/test_iq_inference_context.py tests/test_iq_durable_ssd_boundary.py tests/test_iq_durable_residual_norm.py tests/test_iq_durable_ssd_diagnostic.py
+        run: python -m ruff check --select F,E9 iq_model/norm.py iq_model/position.py iq_model/state/mamba3_cpu.py iq_runtime/model.py iq_runtime/cache.py iq_runtime/qualification.py iq_runtime/config.py tests/test_iq_inference_context.py tests/test_iq_prefill_storage.py tests/test_iq_durable_ssd_boundary.py tests/test_iq_durable_residual_norm.py tests/test_iq_durable_ssd_diagnostic.py
       - name: Pyflakes committed implementation
         if: always()
-        run: python -m pyflakes iq_model/norm.py iq_model/position.py iq_model/state/mamba3_cpu.py iq_runtime/model.py iq_runtime/qualification.py iq_runtime/config.py tests/test_iq_inference_context.py tests/test_iq_durable_ssd_boundary.py
+        run: python -m pyflakes iq_model/norm.py iq_model/position.py iq_model/state/mamba3_cpu.py iq_runtime/model.py iq_runtime/cache.py iq_runtime/qualification.py iq_runtime/config.py tests/test_iq_inference_context.py tests/test_iq_prefill_storage.py tests/test_iq_durable_ssd_boundary.py
       - name: Install pinned CPU PyTorch for type checking
         id: torch_deps
         if: always()
@@ -46,7 +46,7 @@ jobs:
         run: python -m mypy --check-untyped-defs --follow-imports=silent --ignore-missing-imports diagnostics/rmsnorm
       - name: Mypy committed implementation
         if: always() && steps.torch_deps.outcome == 'success'
-        run: python -m mypy --check-untyped-defs --follow-imports=silent --ignore-missing-imports iq_model/norm.py iq_model/position.py iq_model/state/mamba3_cpu.py iq_runtime/model.py iq_runtime/qualification.py iq_runtime/config.py tests/test_iq_inference_context.py tests/test_iq_durable_ssd_boundary.py
+        run: python -m mypy --check-untyped-defs --follow-imports=silent --ignore-missing-imports iq_model/norm.py iq_model/position.py iq_model/state/mamba3_cpu.py iq_runtime/model.py iq_runtime/cache.py iq_runtime/qualification.py iq_runtime/config.py tests/test_iq_inference_context.py tests/test_iq_prefill_storage.py tests/test_iq_durable_ssd_boundary.py
 
   root-cause:
     runs-on: ubuntu-latest
@@ -98,6 +98,9 @@ jobs:
           set -e
           test "$status" -eq 2
           printf '%s\n' "$output" | grep -- 'qualify-only is read-only'
+      - name: Prefill storage offset regression and compiled parity
+        if: always()
+        run: python -m unittest tests.test_iq_prefill_storage -v
       - name: Full independent CPU unit suite
         if: always()
         run: python -m unittest discover -s tests -t . -p 'test_*.py'

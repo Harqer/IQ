@@ -140,7 +140,15 @@ def prefill_mamba_block(block,residual,state,prefill,tile_fn,project_fn,mlp_fn,t
     """Schedule bounded compiled tiles; preserve full-prefix MLP GEMM geometry."""
     dst=state
     outputs=[]
+    compiled_boundary = (tile_fn is not dense_mamba_prefill_features
+                         or project_fn is not dense_mamba_prefill_projection)
     for piece in residual.split(tile_tokens,dim=1):
+        # split() returns views with position-dependent storage offsets.
+        # Even a contiguous view can retain its offset and trigger a new
+        # Dynamo specialization. Own one bounded tile outside both graphs,
+        # preserving all values, the true tail length and the FP32 boundary.
+        if compiled_boundary:
+            piece=piece.clone(memory_format=torch.contiguous_format)
         features,state=tile_fn(block,piece,state,prefill,chunk_tokens,dtype)
         if features.dtype!=torch.float32:
             raise RuntimeError('Mamba rank contraction must return FP32')

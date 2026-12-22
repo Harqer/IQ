@@ -201,7 +201,9 @@ def verify_mamba_prefill_graph(device,dtype,policy,atol,rtol):
     verify_mamba_rank_precision(device,policy['mamba_prefill_compile_backend'],policy['deferred_fusion'])
     cfg=CPUConfig(32,1,d_state=16,headdim=16)
     tile=policy['prefill_tile_tokens']; chunk=policy['ssd_chunk_tokens']
-    length=tile+max(1,tile-2)
+    # Exercise more distinct input offsets than Dynamo's default limit (8),
+    # plus a genuine partial tail. No change to tile/chunk geometry.
+    length=9*tile+max(1,tile-2)
     generator=torch.Generator(device='cpu').manual_seed(71)
     def weight(*shape): return (torch.randn(*shape,generator=generator)*.1).to(dtype)
     class ProbeBlock(nn.Module):
