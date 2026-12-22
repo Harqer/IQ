@@ -140,7 +140,10 @@ def parallel_prefill_features(mixer, x, state=None, chunk_size=32, *, chunk_fn=N
     log_a=a*dt; beta=(-trap_logits).sigmoid()*dt*log_a.exp(); gamma=trap_logits.sigmoid()*dt
     # Rotary phase is a prefix sum, not one update per token.
     angles=state.angle[:,None]+(rawangle.float().tanh().unsqueeze(2)*dt.unsqueeze(-1)*math.pi).cumsum(1)
-    v=v.reshape(b,t,n,p); z=z.reshape(b,t,n,p)
+    # TorchTPU compiled backward requires a compact, zero-offset value lane.
+    # Pack it once for all consumers, preserving autograd and the BF16 cast.
+    v=v.reshape(b,t,n,p).clone(memory_format=torch.contiguous_format)
+    z=z.reshape(b,t,n,p)
     def rotate(raw,norm,bias):
         y=norm(raw.reshape(b,t,r,1,s)).expand(-1,-1,-1,n,-1)
         dtype=y.dtype
@@ -154,8 +157,19 @@ def parallel_prefill_features(mixer, x, state=None, chunk_size=32, *, chunk_fn=N
     outputs=[]; ss=state.ssm; pk=state.k; pv=state.v
     for start in range(0,t,chunk_size):
         sl=slice(start,min(t,start+chunk_size))
-        o,ss=chunk_fn(q[:,sl],k[:,sl],v[:,sl],pk,pv,ss,log_a[:,sl],beta[:,sl],gamma[:,sl],c.mimo_x)
-        pk=k[:,sl][:,-1].to(state.k.dtype); pv=v[:,sl][:,-1].to(state.v.dtype)
+        operands=(q,k,v,log_a,beta,gamma)
+        if start==0 and sl.stop==t:
+            qt,kt,vt,at,bt,gt=operands
+        else:
+            qt,kt,vt,at,bt,gt=(
+                u[:,sl].clone(memory_format=torch.contiguous_format)
+                for u in operands
+            )
+        o,ss=chunk_fn(qt,kt,vt,pk,pv,ss,at,bt,gt,c.mimo_x)
+        # Carry owning K/V snapshots rather than views into prior tiles.
+        # clone is differentiable; do not detach recurrent state.
+        pk=kt[:,-1].to(state.k.dtype).clone(memory_format=torch.contiguous_format)
+        pv=vt[:,-1].to(state.v.dtype).clone(memory_format=torch.contiguous_format)
         outputs.append(o)
     o=torch.cat(outputs,1)
     xv=v.float().unsqueeze(2)*c.mimo_x.permute(1,0,2).float()[None,None]
