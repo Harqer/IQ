@@ -4,6 +4,7 @@ from pathlib import Path
 import tempfile
 import unittest
 from types import SimpleNamespace
+from typing import Any
 from unittest.mock import patch
 
 from iq_runtime.readiness import CASES, case_record, generate_case, matches, run_bulk
@@ -97,7 +98,7 @@ class ReadinessTests(unittest.TestCase):
                 "numerical_gate_passed": True, "generation_passed": True,
                 "memory_reserve_passed": True, "candidate_speedup_passed": True,
             }))
-            ns = {
+            ns: dict[str, Any] = {
                 "WORK": work, "RUN_ID": "run", "REV": "rev",
                 "PARITY_RECORD": {"trained_context": {"passed": True, "context": 4096}},
                 "MAX_CONTEXT": 4096, "MAX_NEW_TOKENS": 8,
