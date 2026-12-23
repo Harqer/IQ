@@ -64,7 +64,12 @@ def main(argv=None):
     parser.add_argument('--max-new-tokens',type=int,default=32)
     parser.add_argument('--context-window',type=int,default=None,help='Qualify this many total tokens; defaults to the trained baseline or request length, whichever is larger')
     parser.add_argument('--qualify-only',action='store_true',help='Run real startup and numerical qualification; do not enter generation or publish durable state')
+    parser.add_argument('--readiness',action='store_true',help='Run one qualified model and four real smoke prompts without repeated setup')
     args=parser.parse_args(argv)
+    if args.readiness and (args.qualify_only or args.persist_inference or args.resume_inference or args.persist_compiler_cache):
+        parser.error('--readiness is a read-only, fresh full qualification and bulk generation')
+    if args.readiness and args.prompt != parser.get_default('prompt'):
+        parser.error('--readiness uses fixed evaluation prompts, not --prompt')
     if args.qualify_only and (args.persist_inference or args.resume_inference or args.persist_compiler_cache):
         parser.error('--qualify-only is read-only; durable persistence/resume is not permitted')
     if 'torch' in sys.modules or 'torch_tpu' in sys.modules:
@@ -72,6 +77,9 @@ def main(argv=None):
     sys.dont_write_bytecode=True
     sys.path.insert(0,str(ROOT))
     from iq_runtime.config import Settings
+    if args.readiness:
+        from iq_runtime.readiness import CASES, run_bulk
+        args.prompt=CASES[0].prompt
     run=IQRun(Settings(mode='inference',backend=args.backend,allow_cpu_int8=False,
                        inference_checkpoint_schema=args.checkpoint_schema,
                        persist_inference=args.persist_inference,resume_inference=args.resume_inference,
@@ -85,6 +93,9 @@ def main(argv=None):
         print('NUMERICAL QUALIFICATION PASSED; generation not run; production_certified=false',flush=True)
         return
     run.generate()
+    if args.readiness:
+        with run.namespace['stage']('bulk_readiness'):
+            run_bulk(run.namespace)
 
 
 if __name__=='__main__':
