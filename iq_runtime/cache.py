@@ -558,12 +558,15 @@ class IQSession:
     def close(self): self.valid=False; self.states.clear(); self.mamba_steps.clear(); self.mamba_decode=None; self.attention_decode=None; self.parallel_prefill=None; self.mamba_prefill_tile=None; self.mamba_prefill_features=None; self.mamba_prefill_projection=None; self.mamba_prefill_mlp=None
 
     @torch.inference_mode()
-    def run(self,ids, *, check_finite=True, prefill_observer=None):
+    def run(self,ids, *, check_finite=True, prefill_observer=None, decode_observer=None):
         if not self.valid: raise RuntimeError('cache invalidated; create a new session')
         if not ids or self.pos+len(ids)>self.capacity: raise ValueError('invalid input or cache capacity exceeded')
         if self.pos and len(ids)!=1: raise ValueError('decode accepts exactly one token after prefill')
         if prefill_observer is not None and (self.pos or getattr(self.model,'packed_int8',False)):
             raise ValueError('prefill observer requires a fresh dense session')
+        if decode_observer is not None and (not self.pos or getattr(self.model,'packed_int8',False)):
+            raise ValueError('decode observer requires an initialized dense session')
+        observer=decode_observer if self.pos else prefill_observer
         vocab=self.model.vocab_size if hasattr(self.model,"vocab_size") else self.model.embedding.shape[0]
         if any(type(i) is not int or not 0<=i<vocab for i in ids): raise ValueError('invalid token ID')
         try:
@@ -574,10 +577,11 @@ class IQSession:
                 for b in self.model.blocks:
                     if self.trace: self.trace('layer.start',layer=b.i,pos=self.pos,tokens=len(ids))
                     state=self.states[b.i]
-                    if prefill_observer is not None: residual=x
+                    if observer is not None: residual=x
                     if b.i not in self.attention_layers and self.pos and len(ids)==1 and not packed:
                         assert self.mamba_decode is not None
                         x=self.mamba_decode(b,x,state,self.mamba_steps[b.i],self.dtype)
+                        if observer is not None: observer(b,residual,x)
                         if self.trace:
                             if check_finite and not torch.isfinite(x).all().item(): raise FloatingPointError(f'nonfinite block {b.i}')
                             self.trace('layer.ok',layer=b.i,pos=self.pos,tokens=len(ids))
@@ -589,6 +593,7 @@ class IQSession:
                         with precision_scope(self.device,self.attention_precision):
                             x=self.attention_decode(b,x,state,p,ec,eh,self.dtype)
                         state.advance()
+                        if observer is not None: observer(b,residual,x)
                         if self.trace:
                             if check_finite and not torch.isfinite(x).all().item(): raise FloatingPointError(f'nonfinite block {b.i}')
                             self.trace('layer.ok',layer=b.i,pos=self.pos,tokens=len(ids))
@@ -596,7 +601,7 @@ class IQSession:
                     if b.i not in self.attention_layers and not self.pos and self.mamba_prefill_tile is not None:
                         x=prefill_mamba_block(b,x,state,self.mamba_prefill_features,self.mamba_prefill_tile,self.mamba_prefill_projection,self.mamba_prefill_mlp,
                                               self.prefill_tile_tokens,self.ssd_chunk_tokens,self.dtype)
-                        if prefill_observer is not None: prefill_observer(b,residual,x)
+                        if observer is not None: observer(b,residual,x)
                         if self.trace:
                             if check_finite and not torch.isfinite(x).all().item(): raise FloatingPointError(f'nonfinite block {b.i}')
                             self.trace('layer.ok',layer=b.i,pos=self.pos,tokens=len(ids))
@@ -619,7 +624,7 @@ class IQSession:
                             else:
                                 y=prefill_recurrent(b.mixer,norm,state,self.parallel_prefill,self.prefill_tile_tokens,self.ssd_chunk_tokens)
                     x=residual_mlp(b,x+y.float(),self.dtype,packed)
-                    if prefill_observer is not None: prefill_observer(b,residual,x)
+                    if observer is not None: observer(b,residual,x)
                     if self.trace:
                         if check_finite and not torch.isfinite(x).all().item(): raise FloatingPointError(f'nonfinite block {b.i}')
                         self.trace('layer.ok',layer=b.i,pos=self.pos,tokens=len(ids))

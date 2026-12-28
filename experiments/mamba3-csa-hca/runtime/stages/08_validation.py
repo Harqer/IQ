@@ -167,7 +167,8 @@ if SETTINGS.mode=='inference' and TARGET!='cpu_int8':
             return out,ms,ms
 
     def qualified_functions():
-        funcs=[rms_norm_fp32,store_recurrent_state,dense_mamba_decode,dense_mamba_decode_features,dense_mamba_decode_output,dense_mamba_prefill_features,dense_mamba_prefill_projection,prefill_mamba_block,dense_attention_decode,stop_token_ids,verified_trajectory,AttentionCache.advance,residual_mlp,prefill_recurrent,select_token,native_token_statistics,fixed_ssd_chunk,parallel_chunk,parallel_prefill,parallel_prefill_features,project_mamba_features,mimo_rank_contract,recurrent_step,fp32_einsum,fused_attention_values,compile_inference_graph,CompressorCache.seed,AttentionCache.prefill,stable_topk,CompressorCache.__init__,CompressorCache.append,AttentionCache.__init__,AttentionCache.forward,IQSession.__init__,IQSession.run,AttentionCache.static_decode,AttentionCache.decode,CompressorCache.static_append,memory_admission,reference_logits,original_attention_forward,check_close,qualify_live_prefill,reference_with_block_inputs,qualify_decode_blocks,qualify_decode_block,type(model).forward,type(model.blocks[0]).forward]
+        from iq_runtime.model import rotary_phase_prefix
+        funcs=[rotary_phase_prefix,rms_norm_fp32,store_recurrent_state,dense_mamba_decode,dense_mamba_decode_features,dense_mamba_decode_output,dense_mamba_prefill_features,dense_mamba_prefill_projection,prefill_mamba_block,dense_attention_decode,stop_token_ids,verified_trajectory,AttentionCache.advance,residual_mlp,prefill_recurrent,select_token,native_token_statistics,fixed_ssd_chunk,parallel_chunk,parallel_prefill,parallel_prefill_features,project_mamba_features,mimo_rank_contract,recurrent_step,fp32_einsum,fused_attention_values,compile_inference_graph,CompressorCache.seed,AttentionCache.prefill,stable_topk,CompressorCache.__init__,CompressorCache.append,AttentionCache.__init__,AttentionCache.forward,IQSession.__init__,IQSession.run,AttentionCache.static_decode,AttentionCache.decode,CompressorCache.static_append,memory_admission,reference_logits,original_attention_forward,check_close,qualify_live_prefill,reference_with_block_inputs,qualify_decode_blocks,qualify_decode_block,type(model).forward,type(model.blocks[0]).forward]
         funcs.extend(f for b in model.blocks if b.i in LAYERS for f in (type(b.mixer).forward,type(b.mixer).rope,type(b.mixer).overlap,type(b.mixer).overlap_memory))
         funcs.extend(type(b.mixer.core).step for b in model.blocks if b.i not in LAYERS)
         return funcs
@@ -314,9 +315,26 @@ if SETTINGS.mode=='inference' and TARGET!='cpu_int8':
                             chosen=int(ref.argmax().cpu().item()); tokens.append(chosen)
                             (ref,block_inputs,block_outputs),rm,_=timer.run(lambda:reference_with_block_inputs(tokens))
                             qualify_decode_blocks(session,block_inputs,block_outputs)
-                            del block_inputs,block_outputs
-                            cached,cm,_=timer.run(lambda:session.run([chosen],check_finite=False))
-                            check_close(f'requested_context_decode_{i}',cached,ref,top=True); times.append({'cached_ms':cm,'reference_ms':rm,'reference_hooks':True})
+                            # Collect the actual cascading final-token chain during the
+                            # existing decode. No extra prefill or model replay.
+                            live_inputs={}; live_outputs={}
+                            def observe_decode(block,residual,output):
+                                live_inputs[block.i]=residual
+                                live_outputs[block.i]=output
+                            cached,cm,_=timer.run(lambda:session.run([chosen],check_finite=False,decode_observer=observe_decode))
+                            try:
+                                check_close(f'requested_context_decode_{i}',cached,ref,top=True)
+                            except AssertionError:
+                                try:
+                                    for block in model.blocks:
+                                        check_close(f'actual_chain_{i}_block_{block.i}_input',live_inputs[block.i],block_inputs[block.i],required=False)
+                                        check_close(f'actual_chain_{i}_block_{block.i}_output',live_outputs[block.i],block_outputs[block.i],required=False)
+                                except Exception as exc:
+                                    event('decode.diagnostic.error',detail=redact(str(exc)))
+                                raise
+                            finally:
+                                del block_inputs,block_outputs,live_inputs,live_outputs
+                            times.append({'cached_ms':cm,'reference_ms':rm,'reference_hooks':True})
                         assert session.pos==MAX_CONTEXT
                         try: session.run([tokens[-1]])
                         except ValueError: pass

@@ -116,6 +116,21 @@ def mimo_rank_contract(gated, weight):
     """MIMO rank contraction on FP32 operands; round only after the rank sum."""
     return torch.einsum('btrnp,rnp->btnp',gated,weight)
 
+def rotary_phase_prefix(initial: torch.Tensor, increments: torch.Tensor) -> torch.Tensor:
+    """Apply the decode FP32 phase recurrence at every token of a prefill tile.
+
+    Adding a cumsum to a nonzero start is not partition-invariant in floating
+    point. The serial dependency is only the small rotary phase, not the SSD
+    state or its MIMO contractions; all batch/head/angle lanes stay parallel.
+    """
+    current = initial
+    phases = []
+    for increment in increments.unbind(dim=1):
+        current = current + increment
+        phases.append(current)
+    return torch.stack(phases, dim=1)
+
+
 def parallel_prefill_features(mixer, x, state=None, chunk_size=32, *, chunk_fn=None):
     """Candidate for IQ's Mamba3CPU checkpoint-compatible module on TPU/CUDA.
     Preserve native CUDA MIMO when already available. No CPU fallback.
@@ -138,8 +153,10 @@ def parallel_prefill_features(mixer, x, state=None, chunk_size=32, *, chunk_fn=N
     # Computing the complement after rounding can erase the previous-token term.
     trap_logits=rawtrap.float()
     log_a=a*dt; beta=(-trap_logits).sigmoid()*dt*log_a.exp(); gamma=trap_logits.sigmoid()*dt
-    # Rotary phase is a prefix sum, not one update per token.
-    angles=state.angle[:,None]+(rawangle.float().tanh().unsqueeze(2)*dt.unsqueeze(-1)*math.pi).cumsum(1)
+    # Use the same rounding order as the recurrent rotary update. Keeping the
+    # angle scan independent of the SSD tile partition prevents BF16 Q/K drift.
+    increments=rawangle.float().tanh().unsqueeze(2)*dt.unsqueeze(-1)*math.pi
+    angles=rotary_phase_prefix(state.angle,increments)
     # TorchTPU compiled backward requires a compact, zero-offset value lane.
     # Pack it once for all consumers, preserving autograd and the BF16 cast.
     v=v.reshape(b,t,n,p).clone(memory_format=torch.contiguous_format)
