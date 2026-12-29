@@ -8,8 +8,9 @@ from torch.utils.checkpoint import checkpoint as recompute
 from transformers import AutoTokenizer
 from huggingface_hub import hf_hub_download
 from .config import LAYERS, ATTENTION_MODES, CSA_LAYERS, ARCHITECTURE, SCHEMA
-from .cache import fp32_einsum, stable_topk, fused_attention_values
-from iq_model.norm import rms_norm_fp32
+from .cache import fp32_einsum, chronological_topk, fused_attention_values
+from iq_model.norm import _two_sum, rms_norm_fp32
+from iq_model.state.mamba3_cpu import trapezoid_state_sum
 from iq_model.attention.compressed import CompressedSparseContextAttention, HeavilyCompressedContextAttention
 
 def path_sha(p):
@@ -57,60 +58,100 @@ def migrate_fused_attention(state):
     return cfg,result
 
 
-def parallel_chunk(q, k, v, old_k, old_v, initial, log_a, beta, gamma, mimo_x):
-    """q/k: B,T,R,N,S; v: B,T,N,P; initial: B,N,P,S.
-    log_a/beta/gamma: B,T,N; mimo_x: N,R,P. Return B,T,R,N,P and final state.
-    No token loop or full [B,T,N,P,S] state materialization.
+def affine_state_prefix(a, hi, lo):
+    """Work-efficient parallel prefix of compensated affine state updates.
+
+    Adjacent affine maps compose in parallel. Scan the half-size group,
+    then fill the intervening positions concurrently. This needs linear
+    work in the tile length with logarithmic dependency depth.
     """
-    # B,N,T,R,S/P; current and previous-token MIMO contributions.
-    qn = q.float().permute(0,3,1,2,4)
-    # Cache K is normally stored at the projection dtype. In that case both
-    # trapezoidal terms use overlapping windows of one boundary-inclusive K.
-    # Retain the original storage conversion if callers supply different dtypes.
-    same_key_dtype = k.dtype == old_k.dtype
-    if same_key_dtype:
-        key_bank = torch.cat((old_k[:,None],k),1).float().permute(0,3,1,2,4)
-        kn,pk = key_bank[:,:,1:],key_bank[:,:,:-1]
+    length=hi.shape[2]
+    if length==1:
+        return hi,lo
+
+    def compose(ar, left_hi, left_lo, right_hi, right_lo):
+        h,e=_two_sum(ar*left_hi,right_hi)
+        return _two_sum(h,(e+ar*left_lo)+right_lo)
+
+    pairs=length//2
+    odd=a[:,:,1:2*pairs:2]
+    even=a[:,:,0:2*pairs:2]
+    ph,pl=compose(odd,hi[:,:,0:2*pairs:2],lo[:,:,0:2*pairs:2],
+                  hi[:,:,1:2*pairs:2],lo[:,:,1:2*pairs:2])
+    odd_hi,odd_lo=affine_state_prefix(odd*even,ph,pl)
+    # State at any noninitial even position uses its preceding odd prefix.
+    even_count=(length+1)//2
+    if even_count==1:
+        even_hi,even_lo=hi[:,:,:1],lo[:,:,:1]
     else:
-        kn = k.float().permute(0,3,1,2,4)
-        pk = torch.cat((old_k[:,None], k[:,:-1].to(old_k.dtype)),1).float().permute(0,3,1,2,4)
-    weight = mimo_x.float()[None,:,None]
-    vv = v.float().permute(0,2,1,3).unsqueeze(3) * weight
-    # Previous V differs only at the left boundary; reuse the rank projection.
-    boundary_v = old_v.float()[:,:,None,None,:] * weight
-    pv = torch.cat((boundary_v,vv[:,:,:-1]),2)
-    b,n,t,r,s = qn.shape
-    p = vv.shape[-1]
-    increments = log_a.float().transpose(1,2)
-    prefix = increments.cumsum(-1)
-    idx = torch.arange(t,device=q.device)
-    # Each column j accumulates only the increments after source token j.
-    # Subtracting two rounded prefixes loses short intervals after a large
-    # earlier decay. Direct segmented sums retain those increments in FP32.
-    delta = torch.where(idx[:,None]>idx[None,:],increments.unsqueeze(-1),0.).cumsum(-2)
-    decay = torch.exp(delta.clamp_max(0)).masked_fill(idx[:,None]<idx[None,:],0)
-    # Matrix contractions parallel across all query positions, heads and ranks.
-    q2 = qn.reshape(b,n,t*r,s)
-    def query_key(keys):
-        count = keys.shape[2]
-        return torch.matmul(q2,keys.reshape(b,n,count*r,s).transpose(-1,-2)).reshape(b,n,t,r,count,r)
-    if same_key_dtype:
-        dots = query_key(key_bank)
-        cur_dots,prev_dots = dots[:,:,:,:,1:],dots[:,:,:,:,:-1]
-    else:
-        cur_dots,prev_dots = query_key(kn),query_key(pk)
-    def contribution(keys, values, coeff, dots):
-        weighted = dots * (decay * coeff.float().transpose(1,2).unsqueeze(-2))[:,:, :,None,:,None]
-        out = torch.matmul(weighted.reshape(b,n,t*r,t*r),values.reshape(b,n,t*r,p)).reshape(b,n,t,r,p)
-        last = (decay[:,:,-1,:]*coeff.float().transpose(1,2))[:,:,:,None,None]
-        final = torch.matmul((values*last).reshape(b,n,t*r,p).transpose(-1,-2),keys.reshape(b,n,t*r,s))
-        return out, final
-    cur, cur_state = contribution(kn,vv,gamma,cur_dots)
-    prev, prev_state = contribution(pk,pv,beta,prev_dots)
-    base = torch.matmul(q2,initial.float().transpose(-1,-2)).reshape(b,n,t,r,p)
-    base = base * prefix.exp()[:,:,:,None,None]
-    final = initial.float()*prefix[:,:,-1,None,None].exp()+cur_state+prev_state
-    return (base+cur+prev).permute(0,2,3,1,4),final
+        eh,el=compose(a[:,:,2::2],odd_hi[:,:,:even_count-1],
+                      odd_lo[:,:,:even_count-1],hi[:,:,2::2],lo[:,:,2::2])
+        even_hi=torch.cat((hi[:,:,:1],eh),2)
+        even_lo=torch.cat((lo[:,:,:1],el),2)
+    out_hi=torch.stack((even_hi[:,:,:pairs],odd_hi),dim=3).flatten(2,3)
+    out_lo=torch.stack((even_lo[:,:,:pairs],odd_lo),dim=3).flatten(2,3)
+    if length%2:
+        out_hi=torch.cat((out_hi,even_hi[:,:,pairs:]),2)
+        out_lo=torch.cat((out_lo,even_lo[:,:,pairs:]),2)
+    return out_hi,out_lo
+
+
+def parallel_chunk(q, k, v, old_k, old_v, initial, log_a, beta, gamma, mimo_x, *, logical_tokens=None):
+    """State-first, parallel affine SSD scan for the Mamba-3 MIMO recurrence.
+
+    q/k: B,T,R,N,S; v: B,T,N,P; initial: B,N,P,S. The current and
+    previous-token trapezoidal outer products are built with rank GEMMs.
+    Parallel prefix composition of affine maps (a, u): S -> a*S + u
+    evaluates every causal state in O(log T) stages. Contract Q against
+    that state, rather than separately contracting its contributions:
+    distributing Q across large cancelling terms can erase a small
+    representable state/readout. All lanes stay FP32; head tiles bound
+    the state-bank workspace. No token-serial decode or architecture change.
+    """
+    t,n=q.shape[1],q.shape[3]
+    end=t if logical_tokens is None else logical_tokens
+    if not 0<end<=t:
+        raise ValueError('invalid logical SSD tile length')
+    outputs=[]; states=[]
+    # A state-first scan needs a temporary time-by-state bank. Bound each
+    # contraction to sixteen heads rather than materializing the whole layer.
+    for start in range(0,n,16):
+        head_slice=slice(start,min(n,start+16))
+        qn=q[:,:,:,head_slice].float().permute(0,3,1,2,4)
+        kc=k[:,:,:,head_slice]
+        if k.dtype==old_k.dtype:
+            bank=torch.cat((old_k[:,:,head_slice][:,None],kc),1).float().permute(0,3,1,2,4)
+            kn,pk=bank[:,:,1:],bank[:,:,:-1]
+        else:
+            kn=kc.float().permute(0,3,1,2,4)
+            pk=torch.cat((old_k[:,:,head_slice][:,None],kc[:,:-1].to(old_k.dtype)),1).float().permute(0,3,1,2,4)
+        w=mimo_x[head_slice].float()[None,:,None]
+        vv=v[:,:,head_slice].float().permute(0,2,1,3).unsqueeze(3)*w
+        pv=torch.cat((old_v[:,head_slice].float()[:,:,None,None,:]*w,vv[:,:,:-1]),2)
+        a=log_a[:,:,head_slice].float().transpose(1,2).exp()[...,None,None]
+        cur=torch.matmul((vv*gamma[:,:,head_slice].float().transpose(1,2)[...,None,None]).transpose(-1,-2),kn)
+        prev=torch.matmul((pv*beta[:,:,head_slice].float().transpose(1,2)[...,None,None]).transpose(-1,-2),pk)
+        # Use the same compensated sum as native decode for the boundary.
+        first=trapezoid_state_sum(initial[:,head_slice].float()*a[:,:,0],cur[:,:,0],prev[:,:,0])
+        if t==1:
+            u=first[:,:,None]
+            error=torch.zeros_like(u)
+        else:
+            hi,lo=_two_sum(cur[:,:,1:],prev[:,:,1:])
+            u=torch.cat((first[:,:,None],hi),2)
+            error=torch.cat((torch.zeros_like(first[:,:,None]),lo),2)
+        # Keep the compensated residual through the work-efficient SSD scan.
+        u,error=affine_state_prefix(a,u,error)
+        u=u+error
+        out=torch.matmul(qn,u.transpose(-1,-2))
+        outputs.append(out)
+        # Select the last *logical* state, not a differently associated
+        # padded prefix. This also gives an owning cache allocation.
+        states.append(u[:,:,end-1].clone(memory_format=torch.contiguous_format))
+    y=torch.cat(outputs,1) if len(outputs)>1 else outputs[0]
+    final=torch.cat(states,1) if len(states)>1 else states[0]
+    return y.permute(0,2,3,1,4),final
+
 
 def mimo_rank_contract(gated, weight):
     """MIMO rank contraction on FP32 operands; round only after the rank sum."""
@@ -134,7 +175,7 @@ def rotary_phase_prefix(initial: torch.Tensor, increments: torch.Tensor) -> torc
 def parallel_prefill_features(mixer, x, state=None, chunk_size=32, *, chunk_fn=None):
     """Candidate for IQ's Mamba3CPU checkpoint-compatible module on TPU/CUDA.
     Preserve native CUDA MIMO when already available. No CPU fallback.
-    The chunk loop is bounded; all tokens inside a chunk execute in parallel.
+    The chunk loop is bounded; the affine state scan has logarithmic depth.
     """
     from iq_model.state.mamba3_cpu import CPUMamba3State
     c=mixer.core; cfg=mixer.config
@@ -302,9 +343,17 @@ class AttentionMixer(nn.Module):
         for start in range(0,t,128):
             end=min(t,start+128); p=pos[start:end]; qc=q[:,start:end]
             if self.mode!='hca' and csa.shape[1]:
-                scores=index(iq[:,start:end],iw[:,start:end],p[None,:,None])
-                k=min(z.index_topk,csa.shape[1]); top=stable_topk(scores,k)
-                valid=top<(p[None,:,None]+1)//r; selected=csa[batch[:,None,None],top]
+                k=min(z.index_topk,csa.shape[1])
+                if k==csa.shape[1]:
+                    # Every completed group fits. The indexer only decides
+                    # membership, so chronological order needs no score sort.
+                    selected=csa[:,None].expand(b,end-start,-1,-1)
+                    valid=kpos[None,None,:]<(p[None,:,None]+1)//r
+                    valid=valid.expand(b,-1,-1)
+                else:
+                    scores=index(iq[:,start:end],iw[:,start:end],p[None,:,None])
+                    top=chronological_topk(scores,k)
+                    valid=top<(p[None,:,None]+1)//r; selected=csa[batch[:,None,None],top]
             else:
                 selected=local[:,None,:0].expand(b,end-start,0,z.head_dim)
                 valid=torch.zeros((b,end-start,0),device=x.device,dtype=torch.bool)

@@ -72,7 +72,7 @@ import torch
 import torch.nn.functional as F
 from torch import nn
 
-from ..norm import rms_norm_fp32
+from ..norm import _two_sum, rms_norm_fp32
 
 MAMBA3_CPU_SOURCE_COMMIT = "e9594ce1c732d97440f0332fdc43170a2294dbfa"
 
@@ -220,6 +220,13 @@ class CPUMamba3State:
         self.k.zero_()
         self.v.zero_()
         return self
+
+
+def trapezoid_state_sum(base: torch.Tensor, current: torch.Tensor, previous: torch.Tensor) -> torch.Tensor:
+    """Accumulate the three FP32 state terms without losing cancelling residuals."""
+    hi, lo = _two_sum(base, current)
+    hi, error = _two_sum(hi, previous)
+    return hi + (lo + error)
 
 
 def _heavy_tail_activation(x: torch.Tensor) -> torch.Tensor:
@@ -525,7 +532,7 @@ class _Mamba3MIMOCore(nn.Module):
             state.k.to(torch.float32),
         )
 
-        new_state = state.ssm * alpha[:, :, None, None] + xbt_state + xbt_prev
+        new_state = trapezoid_state_sum(state.ssm * alpha[:, :, None, None], xbt_state, xbt_prev)
         out_r = torch.einsum("bnhs,brns->brnh", new_state, q.to(torch.float32))
         out_r = out_r + (x_vals * self.D[None, :, None])
 

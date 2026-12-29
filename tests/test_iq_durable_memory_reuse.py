@@ -10,7 +10,7 @@ from tests import test_iq_durable_decay as decay
 
 
 class MemoryReuseTests(unittest.TestCase):
-    def test_one_boundary_inclusive_dot_bank_and_precision(self):
+    def test_rank_contractions_and_state_first_precision(self):
         torch.manual_seed(729)
         b,t,r,n,s,p=1,8,4,3,8,5
         for dtype in (torch.float32,torch.bfloat16,torch.float16):
@@ -23,8 +23,11 @@ class MemoryReuseTests(unittest.TestCase):
             args=q,k,v,old_k,old_v,initial,log_a,beta,gamma,weight
             with patch.object(torch,'matmul',wraps=torch.matmul) as matmul:
                 out,state=ctx['parallel_chunk'](*args)
-            self.assertEqual(matmul.call_count,6)
-            self.assertEqual(tuple(matmul.call_args_list[0].args[1].shape),(b,n,s,(t+1)*r))
+            # Two batched rank outer products and one state-first readout;
+            # affine prefix stages do not repeat rank contractions.
+            self.assertEqual(matmul.call_count,3)
+            self.assertEqual(tuple(matmul.call_args_list[0].args[1].shape),(b,n,t,r,s))
+            self.assertEqual(tuple(matmul.call_args_list[2].args[1].shape),(b,n,t,s,p))
             expected,expected_state=decay.DecayTests.oracle(*args)
             torch.testing.assert_close(out,expected,atol=1e-5,rtol=2e-5)
             torch.testing.assert_close(state,expected_state,atol=1e-5,rtol=2e-5)
@@ -33,7 +36,7 @@ class MemoryReuseTests(unittest.TestCase):
                 args=q,k,v,old_k.float(),old_v,initial,log_a,beta,gamma,weight
                 with patch.object(torch,'matmul',wraps=torch.matmul) as matmul:
                     out,state=ctx['parallel_chunk'](*args)
-                self.assertEqual(matmul.call_count,7)
+                self.assertEqual(matmul.call_count,3)
                 expected,expected_state=decay.DecayTests.oracle(*args)
                 torch.testing.assert_close(out,expected,atol=1e-5,rtol=2e-5)
                 torch.testing.assert_close(state,expected_state,atol=1e-5,rtol=2e-5)

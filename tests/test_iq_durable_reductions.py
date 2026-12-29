@@ -31,12 +31,10 @@ class ReductionTests(unittest.TestCase):
                     expected=reference(*args)
                     with patch.object(torch,'bmm',wraps=torch.bmm) as bmm:
                         actual=fused_attention_values(*args)
-                    self.assertEqual(bmm.call_count,2)
-                    self.assertEqual(tuple(bmm.call_args_list[0].args[1].shape),(2,16,13+nc+nh))
-                    # BF16/FP16 output storage rounding may differ at a boundary
-                    # after FP32 GEMM accumulation order changes.
-                    tol=2e-6 if dtype==torch.float32 else torch.finfo(dtype).eps
-                    torch.testing.assert_close(actual,expected,atol=tol,rtol=tol)
+                    # The former packed one-token branch changed the summation
+                    # order. The canonical three-pool graph must not use it.
+                    self.assertEqual(bmm.call_count,0)
+                    torch.testing.assert_close(actual,expected,atol=0,rtol=0)
                 # All values masked: only the learned sink participates.
                 actual=fused_attention_values(q,keys,csa,hca,torch.zeros(13,dtype=torch.bool),torch.zeros_like(cm),torch.zeros_like(hm),sinks,.25)
                 self.assertTrue(torch.equal(actual,torch.zeros_like(q)))

@@ -17,38 +17,15 @@ def fp32_einsum(equation, *operands):
 
 
 def fused_attention_values(q,keys,selected,hca,local_mask,csa_mask,hca_mask,sinks,scale):
-    """One canonical FP32 attention contraction graph for prefill and decode.
+    """Use the same FP32 pool contractions for prefill and decode.
 
-    Reuse the same upcast Q and shared K=V operands across scores and value
-    contractions. Preserve sink normalization, rounding and masks. Single-token
-    decode combines value accumulation into a native batched GEMM; its FP32
-    summation order may differ from the three-pool reference.
-    Native compilers can tile/fuse this graph; no hardware placement is assumed.
+    Compute local, CSA and HCA contributions independently, then add them
+    in that order before the final dtype conversion. A one-token packed
+    GEMM changes the FP32 summation order and can cross a BF16 midpoint.
+    Keep the trained attention graph and its rounded probabilities intact.
+    Shared local/HCA banks are never replicated over query positions.
     """
     with torch.autocast(device_type=q.device.type,enabled=False):
-        if q.shape[1]==1 and keys.dtype==selected.dtype==hca.dtype:
-            # Every query head shares the same three key/value pools at a single
-            # token. Pack once instead of issuing three separate score and
-            # three separate weighted-value contractions. No per-query copies.
-            b,_,heads,_=q.shape
-            bank=torch.cat((keys,selected[:,0],hca),dim=1).float()
-            lengths=(keys.shape[1],selected.shape[2],hca.shape[1])
-            # Native CUDA softmax uses hierarchical reductions (warp/block);
-            # TPU lowers the same op through XLA. Keep the checkpoint's rounded
-            # probabilities and include its sink in the single normalization.
-            masks=[]
-            for mask,length in zip((local_mask,csa_mask,hca_mask),lengths):
-                if mask is None:
-                    mask=torch.ones((length,),device=q.device,dtype=torch.bool)
-                masks.append(torch.broadcast_to(mask,(b,1,heads,length)))
-            scores=(torch.bmm(q[:,0].float(),bank.transpose(1,2))*scale)[:,None]
-            scores=scores.masked_fill(~torch.cat(masks,-1),-torch.inf)
-            sink=sinks.float()[None,None,:,None].expand(b,1,-1,1)
-            weights=torch.cat((scores,sink),-1).softmax(-1).to(keys.dtype)
-            # Sink contributes to normalization but has no value vector.
-            return torch.bmm(weights[:,0,:,:-1].float(),bank)[:,None].to(keys.dtype)
-        # Multiple queries select different CSA entries. Do not replicate the
-        # shared local/HCA bank across query positions merely to fuse GEMMs.
         q32,local32,csa32,hca32=q.float(),keys.float(),selected.float(),hca.float()
         sl=torch.einsum('bqhd,bkd->bqhk',q32,local32)*scale
         if local_mask is not None:
@@ -64,10 +41,12 @@ def fused_attention_values(q,keys,selected,hca,local_mask,csa_mask,hca_mask,sink
         return y.to(keys.dtype)
 
 
-def stable_topk(scores, k):
-    """Top-k membership, with lower index winning boundary ties.
-    No full floating-point sort: kth threshold, prefix tie count, index selection.
-    Only the selected k are sorted by score, with ties by position.
+def chronological_topk(scores, k):
+    """Select the same top-k membership, with ties won by earlier positions.
+
+    Emit indices in chronological order: indexer scores select membership
+    only, not attention weights. Using the physical/ranked order instead
+    changes floating-point reduction order between cache and full prefix.
     """
     if not 0 <= k <= scores.shape[-1]:
         raise ValueError('invalid top-k')
@@ -79,8 +58,20 @@ def stable_topk(scores, k):
     keep = greater | (tied & (tied.cumsum(-1) <= k - greater.sum(-1, keepdim=True)))
     positions = torch.arange(scores.shape[-1], device=scores.device, dtype=torch.int32)
     priority = torch.where(keep, -positions, torch.iinfo(torch.int32).min)
-    idx = priority.topk(k, dim=-1, sorted=True).indices
+    return priority.topk(k, dim=-1, sorted=True).indices
+
+
+def stable_topk(scores, k):
+    """Score-ordered top-k for the independent selection contract."""
+    idx = chronological_topk(scores, k)
     return idx.gather(-1, scores.gather(-1, idx).argsort(dim=-1, descending=True, stable=True))
+
+
+def chronological_ring_positions(pos, window, device):
+    """Physical ring slots ordered by absolute position, including masked tail."""
+    offsets = torch.arange(window, device=device)
+    start = (pos + 1 - window).clamp_min(0)
+    return (start + offsets) % window
 
 
 def recurrent_step(mixer, x, state):
@@ -355,7 +346,11 @@ class AttentionCache:
         decode=t==1
         if decode:
             self.local[:,self.pos%self.window:self.pos%self.window+1].copy_(local)
-            keys=self.local[:,:min(self.pos+1,self.window)]
+            # The ring's physical order differs from chronological order after
+            # wraparound; valid attention candidates must retain the prefill order.
+            first=max(0,self.pos+1-self.window)
+            slots=torch.arange(first,self.pos+1,device=x.device)%self.window
+            keys=self.local.index_select(1,slots)
             keypos=None # all resident positions are visible to this query
         else:
             lp=torch.arange(max(0,self.pos-self.window+1),self.pos,device=x.device)
@@ -383,7 +378,7 @@ class AttentionCache:
                 scores=F.relu(fp32_einsum('bqhd,bkd->bqhk',iq,ik))*z.index_head_dim**-0.5
                 allowed=torch.arange(self.index.count,device=x.device)[None,:]<(p[:,None]+1)//z.csa_compress_rate
                 scores=(scores*iw.unsqueeze(-1)).sum(2).masked_fill(~allowed[None],-torch.inf)
-                top=stable_topk(scores,z.index_topk)
+                top=chronological_topk(scores,z.index_topk)
                 valid=top<(p[None,:,None]+1)//z.csa_compress_rate
                 selected=self.csa.values()[torch.arange(b,device=x.device)[:,None,None],top]
             else:
@@ -416,7 +411,9 @@ class AttentionCache:
         if self.hca is not None:
             kv,gate,bias,norm=m.hca_parameters()
             self.hca.static_append(kv(x),gate(x),bias,norm,m.rope,p,emit_hca)
-        keys=self.local; hca=self.hca.pool if self.hca is not None else local[:,:0]
+        slots=chronological_ring_positions(p,self.window,x.device)
+        keys=self.local.index_select(1,slots)
+        hca=self.hca.pool if self.hca is not None else local[:,:0]
         if self.csa is None:
             selected=local[:,None,:0]
             valid=torch.zeros((1,1,0),device=x.device,dtype=torch.bool)
@@ -428,7 +425,7 @@ class AttentionCache:
                 iq=m.rope(c.index_q_proj(qr).reshape(1,1,z.index_n_heads,z.index_head_dim),p)
                 iw=c.index_weight_proj(x).float()*z.index_n_heads**-0.5
                 scores=(F.relu(fp32_einsum('bqhd,bkd->bqhk',iq,ik))*z.index_head_dim**-0.5*iw.unsqueeze(-1)).sum(2)
-                top=stable_topk(scores.masked_fill(~allowed,-torch.inf),z.index_topk)
+                top=chronological_topk(scores.masked_fill(~allowed,-torch.inf),z.index_topk)
                 selected=self.csa.pool[:,top.reshape(-1)].unsqueeze(1)
                 valid=top<(p+1)//z.csa_compress_rate
             else:
@@ -485,7 +482,7 @@ def fixed_ssd_chunk(fn, size, q, k, v, old_k, old_v, initial, log_a, beta, gamma
     def pad(x):
         if t==size: return x.contiguous()
         return torch.cat((x,x.new_zeros((x.shape[0],size-t,*x.shape[2:]))),dim=1).contiguous()
-    out,final=fn(pad(q),pad(k),pad(v),old_k.contiguous(),old_v.contiguous(),initial.contiguous(),pad(log_a),pad(beta),pad(gamma),mimo_x.contiguous())
+    out,final=fn(pad(q),pad(k),pad(v),old_k.contiguous(),old_v.contiguous(),initial.contiguous(),pad(log_a),pad(beta),pad(gamma),mimo_x.contiguous(),logical_tokens=t)
     return out[:,:t],final
 
 

@@ -51,7 +51,7 @@ if SETTINGS.mode=='inference' and TARGET!='cpu_int8':
             else:
                 c=b.mixer.config; tile=min(capacity,policy["prefill_tile_tokens"]); scan=min(tile,policy["ssd_chunk_tokens"])
                 # Bound projected q/k, rotary, MIMO intermediates, and tile outputs in addition to the old SSD estimate.
-                work=max(work,4*(8*c.nheads*c.headdim*c.d_state+8*c.nheads*scan*c.mimo_rank*c.d_state+8*c.nheads*(scan*c.mimo_rank)**2+8*c.nheads*scan*c.mimo_rank*(c.d_state+c.headdim)+12*capacity*c.d_model+tile*c.nheads*c.mimo_rank*(8*c.d_state+8*c.headdim)))
+                work=max(work,4*(12*min(16,c.nheads)*scan*c.headdim*c.d_state+8*c.nheads*c.headdim*c.d_state+8*c.nheads*scan*c.mimo_rank*c.d_state+8*c.nheads*(scan*c.mimo_rank)**2+8*c.nheads*scan*c.mimo_rank*(c.d_state+c.headdim)+12*capacity*c.d_model+tile*c.nheads*c.mimo_rank*(8*c.d_state+8*c.headdim)))
             work=max(work,4*capacity*(b.mlp_fc1_weight.shape[0]+b.mlp_fc2_weight.shape[0])*3)
         return {'resident_weight_logical_bytes':weights,'persistent_cache_bytes':cache,'estimated_workspace_bytes':work,'reserve_bytes':MEMORY_RESERVE_BYTES,'additional_bytes':cache+work+MEMORY_RESERVE_BYTES}
 
@@ -167,8 +167,11 @@ if SETTINGS.mode=='inference' and TARGET!='cpu_int8':
             return out,ms,ms
 
     def qualified_functions():
-        from iq_runtime.model import rotary_phase_prefix
-        funcs=[rotary_phase_prefix,rms_norm_fp32,store_recurrent_state,dense_mamba_decode,dense_mamba_decode_features,dense_mamba_decode_output,dense_mamba_prefill_features,dense_mamba_prefill_projection,prefill_mamba_block,dense_attention_decode,stop_token_ids,verified_trajectory,AttentionCache.advance,residual_mlp,prefill_recurrent,select_token,native_token_statistics,fixed_ssd_chunk,parallel_chunk,parallel_prefill,parallel_prefill_features,project_mamba_features,mimo_rank_contract,recurrent_step,fp32_einsum,fused_attention_values,compile_inference_graph,CompressorCache.seed,AttentionCache.prefill,stable_topk,CompressorCache.__init__,CompressorCache.append,AttentionCache.__init__,AttentionCache.forward,IQSession.__init__,IQSession.run,AttentionCache.static_decode,AttentionCache.decode,CompressorCache.static_append,memory_admission,reference_logits,original_attention_forward,check_close,qualify_live_prefill,reference_with_block_inputs,qualify_decode_blocks,qualify_decode_block,type(model).forward,type(model.blocks[0]).forward]
+        from iq_runtime.model import affine_state_prefix, rotary_phase_prefix
+        from iq_runtime.cache import chronological_topk, chronological_ring_positions
+        from iq_model.state.mamba3_cpu import trapezoid_state_sum
+        from iq_model.norm import _two_sum
+        funcs=[affine_state_prefix,trapezoid_state_sum,_two_sum,rotary_phase_prefix,chronological_topk,chronological_ring_positions,rms_norm_fp32,store_recurrent_state,dense_mamba_decode,dense_mamba_decode_features,dense_mamba_decode_output,dense_mamba_prefill_features,dense_mamba_prefill_projection,prefill_mamba_block,dense_attention_decode,stop_token_ids,verified_trajectory,AttentionCache.advance,residual_mlp,prefill_recurrent,select_token,native_token_statistics,fixed_ssd_chunk,parallel_chunk,parallel_prefill,parallel_prefill_features,project_mamba_features,mimo_rank_contract,recurrent_step,fp32_einsum,fused_attention_values,compile_inference_graph,CompressorCache.seed,AttentionCache.prefill,stable_topk,CompressorCache.__init__,CompressorCache.append,AttentionCache.__init__,AttentionCache.forward,IQSession.__init__,IQSession.run,AttentionCache.static_decode,AttentionCache.decode,CompressorCache.static_append,memory_admission,reference_logits,original_attention_forward,check_close,qualify_live_prefill,reference_with_block_inputs,qualify_decode_blocks,qualify_decode_block,type(model).forward,type(model.blocks[0]).forward]
         funcs.extend(f for b in model.blocks if b.i in LAYERS for f in (type(b.mixer).forward,type(b.mixer).rope,type(b.mixer).overlap,type(b.mixer).overlap_memory))
         funcs.extend(type(b.mixer.core).step for b in model.blocks if b.i not in LAYERS)
         return funcs
