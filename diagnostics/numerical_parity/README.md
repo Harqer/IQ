@@ -185,3 +185,74 @@ a prediction of TPU speed.
 The correction remains on the audit branch, not main. No actual checkpoint,
 optimizer update, TPU run or generation qualification is represented by
 these CPU results.
+
+## Full-geometry follow-up: remove state-bank overhead and leaf underflow
+
+Baseline: audited revision `a59b89b8431351a3c33c927dcd5ecf2c4bb2b36b`.
+The earlier rejection of an entirely lane-unrolled T=32 graph is superseded
+by a bounded hybrid schedule: static lane microtrees only at T<=8, and
+vectorized outer tree levels for larger tiles. The original recurrence,
+rank-4 MIMO contractions, 16-head tile, compensated high/low state, and
+logical final state are unchanged.
+
+The CPU eager profile identified state concatenations and compensated
+add/subtract operations as the dominant work (about 86.8% of profiled CPU
+time). The rank GEMMs accounted for about 4%. The new schedule precomputes
+decay factors on small head/time tensors, composes the same independent
+pairs and fills the same intervening prefixes, and stacks the rounded
+states once on the production eight-token tile. Thus it retains linear
+work and logarithmic dependency depth without concatenating/interleaving
+full-size compensated banks at each microtree level. For T>8, the outer
+vectorized levels bound the size of the captured lane graph. The existing
+conservative memory admission estimate is deliberately retained, since
+CPU timings are not measurements of accelerator peak memory.
+
+A second distinct underflow defect was found in the leaf decay:
+exp(-110) rounds to zero in binary32, yet 2^100 * exp(-110) is a
+nonzero normal binary32 value. Shared decay arithmetic now range-reduces
+nonpositive log-decays before materializing a subnormal exponential,
+representing the value as m * 2^(-48*s), with normalized m. For example,
+48*ln(2) = 33.25 + 0.02106466687737; the first part and its product with
+the small integer shift are exact, so the remainder can be evaluated
+without a large rounded-log subtraction. Normal FP32 alpha uses the
+original native exponential and multiplication order. Scaling is shared
+by the recurrent step, SSD prefill and previous-token trapezoidal
+coefficient beta. No FP64 arithmetic is introduced into production.
+At log_a <= -200, even the largest finite FP32 state multiplied by the
+exact exponential is below half the least FP32 subnormal; zero is then
+the correct rounded finite-state result. The packed operator gate now
+includes the independent leaf-underflow case as well as the previous
+composed-decay and state-cancellation cases.
+
+CPU-only evidence (PyTorch 2.13.0+cpu, one intra-op thread):
+
+- Full rank/head/state/value geometry: R=4, N=64, S=128, P=64.
+  Independent FP64 oracle passed B/T = 1/8, 1/16, 1/32 and 4/8; full
+  B=1,T=8 FP32 gradients also passed an independent recurrent oracle.
+- 215,047 log-decay/state-magnitude combinations: no premature zero
+  observed, maximum relative error for normal outputs 5.15e-7.
+- Controlled same-process comparison of the exact preceding source and
+  corrected kernel, same seeded full-geometry operands and full-graph
+  CPU Inductor, alternating measurement order over nine warm repetitions:
+  54.805 ms vs 18.871 ms median, a 2.90x speedup. Eager output and final
+  state were bitwise identical on the ordinary fixture. Both compiled
+  versions had identical maximum deviations from the common eager
+  reference. For the corrected compiled operator on the independent
+  typical-magnitude FP64 fixture, maximum absolute output and state
+  errors were 2.3841858e-7 and 1.4901161e-8 respectively.
+- 99 distinct CPU regression tests passed, and all eight reduced-width
+  24-layer synthetic cached/reference logit comparisons were exact.
+- Ruff, Pyflakes, Mypy and syntax/bytecode compilation passed on the
+  changed source; all 282 Python sources compiled.
+
+These findings establish the tested source arithmetic and the CPU
+schedule improvement, not the theoretical exactness of arbitrary
+floating-point sums or arbitrary extreme training gradients. The FP32
+coefficient contract still rounds beta and gamma before their rank
+contractions; unrepresentable coefficients/updates, overflow, arbitrary
+ill-conditioned dot products, and extreme adjoints are not certified.
+The independent gradient check covers ordinary inputs. Different
+floating-point association across chunk partitions can still round
+differently; no tolerance is relaxed. The actual trained checkpoint and
+accelerator-specific compiler and performance behavior remain unqualified.
+No TPU/GPU was used, and no accelerator-run recommendation is made.

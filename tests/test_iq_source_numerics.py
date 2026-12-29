@@ -4,11 +4,14 @@ import unittest
 import torch
 
 from iq_model.state.mamba3_cpu import trapezoid_state_sum
+from iq_model.state.ssd_decay import (
+    affine_decay_apply, affine_decay_normalize, affine_decay_from_log, apply_decay_factors,
+)
 from iq_runtime.cache import (
     chronological_ring_positions, chronological_topk, fixed_ssd_chunk,
     fused_attention_values, stable_topk,
 )
-from iq_runtime.model import affine_decay_apply, affine_decay_normalize, parallel_chunk
+from iq_runtime.model import parallel_chunk
 
 
 class StateFirstTests(unittest.TestCase):
@@ -96,29 +99,102 @@ class StateFirstTests(unittest.TestCase):
             expected = (a.double()*b.double()*x.double()).float()
             torch.testing.assert_close(actual,expected,atol=0,rtol=0)
 
+    def test_leaf_decay_and_beta_do_not_underflow_before_scaling(self):
+        log_a = torch.tensor([-110., -120., -140., -170., -199.])
+        x = torch.full_like(log_a, 2.0**125)
+        decay, _, _ = affine_decay_from_log(log_a)
+        result = apply_decay_factors(decay, x)
+        expected = (log_a.double().exp()*x.double()).float()
+        self.assertEqual(log_a[0].exp().item(), 0.)
+        self.assertGreater(expected[0].item(), torch.finfo(torch.float32).tiny)
+        torch.testing.assert_close(result, expected, atol=0, rtol=2e-6)
+        # The same scaling primitive is used for the actual beta coefficient
+        # and recurrent initial-state multiplier, not just the SSD scan.
+        ordinary = torch.linspace(-80, 0, 81)
+        x2 = torch.linspace(.125, 4, 81)
+        factors, _, _ = affine_decay_from_log(ordinary)
+        torch.testing.assert_close(apply_decay_factors(factors, x2),
+                                   ordinary.exp()*x2, atol=0, rtol=0)
+        a = torch.tensor(-110., requires_grad=True)
+        factors, _, _ = affine_decay_from_log(a)
+        scaled = apply_decay_factors(factors, torch.tensor(2.0**100))
+        grad, = torch.autograd.grad(scaled, a)
+        expected_grad = (a.detach().double().exp()*2.0**100).float()
+        torch.testing.assert_close(grad, expected_grad, atol=0, rtol=2e-6)
+
+    def test_leaf_decay_range_reduction_across_exponents(self):
+        log_a = (torch.arange(-51200,-20479,dtype=torch.float32)/256)[:,None]
+        x = torch.tensor([2.**-140,2.**-100,1.,2.**50,2.**100,2.**125,
+                          torch.finfo(torch.float32).max])[None,:]
+        decay, _, _ = affine_decay_from_log(log_a)
+        actual = apply_decay_factors(decay,x)
+        expected = (log_a.double().exp()*x.double()).float()
+        # Permit binary32 rounding at the subnormal boundary, but never a
+        # premature zero when a normal output is mathematically possible.
+        torch.testing.assert_close(actual,expected,atol=2.**-149,rtol=1e-6)
+        self.assertFalse(bool(((expected>=torch.finfo(torch.float32).tiny)&(actual==0)).any()))
+
+    def test_extreme_leaf_with_nonzero_state_and_fixed_padding(self):
+        from tests.test_iq_durable_decay import DecayTests
+        q = torch.ones(1,3,4,1,1)
+        k = torch.zeros_like(q)
+        v = torch.zeros(1,3,1,1)
+        log_a = torch.tensor([[[-110.],[-10.],[0.]]])
+        initial = torch.full((1,1,1,1),2.0**100)
+        zero = torch.zeros_like(log_a)
+        args = (q,k,v,k[:,0],v[:,0],initial,log_a,zero,zero,torch.ones(1,4,1))
+        expected = DecayTests.oracle(*args)
+        compiled = torch.compile(parallel_chunk,backend='aot_eager',fullgraph=True,dynamic=False)
+        for fn in (parallel_chunk,compiled):
+            for actual,ref in zip(fixed_ssd_chunk(fn,8,*args),expected):
+                torch.testing.assert_close(actual,ref,atol=0,rtol=2e-6)
+
     def test_bulk_hardware_probe_on_cpu(self):
         from iq_runtime.qualification import verify_ssd_state_arithmetic
         for dtype in (torch.bfloat16,torch.float16):
             result=verify_ssd_state_arithmetic(torch.device('cpu'),dtype,'aot_eager',False)
-            self.assertEqual(result,{'eager':True,'compiled':True,'cancellation':True,'scaled_decay':True})
+            self.assertEqual(result,{'eager':True,'compiled':True,'cancellation':True,'scaled_decay':True,'leaf_decay':True})
 
     @torch.inference_mode()
     def test_full_production_ssd_geometry_against_fp64_oracle(self):
         from tests.test_iq_durable_decay import DecayTests
         g = torch.Generator().manual_seed(314)
-        b,t,r,n,s,p = 1,8,4,64,128,64
+        r,n,s,p = 4,64,128,64
         def bf(*shape):
             return (torch.randn(shape,generator=g)*.2).bfloat16()
+        for b,t in ((1,8),(1,16),(1,32),(4,8)):
+            with self.subTest(batch=b,tile=t):
+                args = (
+                    bf(b,t,r,n,s), bf(b,t,r,n,s), bf(b,t,n,p), bf(b,r,n,s),
+                    bf(b,n,p), torch.randn(b,n,p,s,generator=g)*.2,
+                    -torch.rand(b,t,n,generator=g), torch.rand(b,t,n,generator=g)*.1,
+                    torch.rand(b,t,n,generator=g)*.1, bf(n,r,p),
+                )
+                actual = parallel_chunk(*args)
+                expected = DecayTests.oracle(*args)
+                for a,e in zip(actual,expected):
+                    torch.testing.assert_close(a,e,atol=1e-5,rtol=2e-5)
+
+    def test_full_geometry_training_gradient(self):
+        from tests.test_iq_durable_decay import DecayTests
+        g = torch.Generator().manual_seed(315)
+        b,t,r,n,s,p = 1,8,4,64,128,64
+        def sample(*shape):
+            return (torch.randn(shape,generator=g)*.125).requires_grad_()
         args = (
-            bf(b,t,r,n,s), bf(b,t,r,n,s), bf(b,t,n,p), bf(b,r,n,s),
-            bf(b,n,p), torch.randn(b,n,p,s,generator=g)*.2,
-            -torch.rand(b,t,n,generator=g), torch.rand(b,t,n,generator=g)*.1,
-            torch.rand(b,t,n,generator=g)*.1, bf(n,r,p),
+            sample(b,t,r,n,s),sample(b,t,r,n,s),sample(b,t,n,p),
+            sample(b,r,n,s),sample(b,n,p),sample(b,n,p,s),
+            (-torch.rand(b,t,n,generator=g)).requires_grad_(),
+            sample(b,t,n),sample(b,t,n),sample(n,r,p),
         )
-        actual = parallel_chunk(*args)
-        expected = DecayTests.oracle(*args)
+        out,state = parallel_chunk(*args)
+        actual = torch.autograd.grad(out.square().mean()+state.square().mean(),args)
+        out,state = DecayTests.oracle(*args)
+        expected = torch.autograd.grad(out.square().mean()+state.square().mean(),args)
         for a,e in zip(actual,expected):
-            torch.testing.assert_close(a,e,atol=1e-5,rtol=2e-5)
+            # Mean loss gradients are small; use a relative bound and a small
+            # absolute budget rather than the forward-state tolerance.
+            torch.testing.assert_close(a,e,atol=1e-9,rtol=2e-5)
 
     def test_head_tiling_matches_independent_double_oracle_and_gradients(self):
         from tests.test_iq_durable_decay import DecayTests

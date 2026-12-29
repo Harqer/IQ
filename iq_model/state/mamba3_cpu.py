@@ -73,6 +73,7 @@ import torch.nn.functional as F
 from torch import nn
 
 from ..norm import _two_sum, rms_norm_fp32
+from .ssd_decay import affine_decay_from_log, apply_decay_factors
 
 MAMBA3_CPU_SOURCE_COMMIT = "e9594ce1c732d97440f0332fdc43170a2294dbfa"
 
@@ -509,9 +510,9 @@ class _Mamba3MIMOCore(nn.Module):
         nxt_v = x4
         nxt_k = k_rot.to(state.k.dtype)
 
-        alpha = torch.exp(a_mat * dt)
+        decay, _, _ = affine_decay_from_log(a_mat * dt)
         # Same FP32 coefficients as parallel MIMO prefill; avoid cancellation.
-        beta = torch.sigmoid(-trap_logits) * dt * alpha
+        beta = apply_decay_factors(decay, torch.sigmoid(-trap_logits) * dt)
         gamma = torch.sigmoid(trap_logits) * dt
 
         # The transferred checkpoint can store MIMO factors in BF16. Contract
@@ -532,7 +533,9 @@ class _Mamba3MIMOCore(nn.Module):
             state.k.to(torch.float32),
         )
 
-        new_state = trapezoid_state_sum(state.ssm * alpha[:, :, None, None], xbt_state, xbt_prev)
+        new_state = trapezoid_state_sum(apply_decay_factors(
+            (decay[0][:,:,None,None],decay[1][:,:,None,None],decay[2][:,:,None,None]),state.ssm),
+            xbt_state, xbt_prev)
         out_r = torch.einsum("bnhs,brns->brnh", new_state, q.to(torch.float32))
         out_r = out_r + (x_vals * self.D[None, :, None])
 

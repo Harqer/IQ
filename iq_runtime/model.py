@@ -11,6 +11,10 @@ from .config import LAYERS, ATTENTION_MODES, CSA_LAYERS, ARCHITECTURE, SCHEMA
 from .cache import fp32_einsum, chronological_topk, fused_attention_values
 from iq_model.norm import _two_sum, rms_norm_fp32
 from iq_model.state.mamba3_cpu import trapezoid_state_sum
+from iq_model.state.ssd_decay import (
+    affine_decay_normalize,
+    affine_decay_factors, affine_decay_from_log, apply_decay_factors,
+)
 from iq_model.attention.compressed import CompressedSparseContextAttention, HeavilyCompressedContextAttention
 
 def path_sha(p):
@@ -58,83 +62,106 @@ def migrate_fused_attention(state):
     return cfg,result
 
 
-def affine_decay_normalize(mantissa, shift, *, steps=1):
-    """Keep a nonzero decay mantissa in [2**-48, 1] and a base-2**-48 shift.
+def affine_tree_factors(log_a):
+    """Build decay coefficients once on the small head/time tensors.
 
-    Products of two normalized mantissas cannot underflow in FP32.
-    Powers of two rescale exactly. Three steps cover even the smallest
-    positive FP32 input; subsequent pair compositions need only one.
+    Each level represents consecutive affine pairs. State coordinates
+    are not involved in constructing these factors.
     """
-    for _ in range(steps):
-        small=(mantissa>0)&(mantissa<2.0**-48)
-        mantissa=mantissa*torch.where(small,torch.full_like(mantissa,2.0**48),torch.ones_like(mantissa))
-        shift=shift+small.to(torch.int32)
-    return mantissa,shift
+    leaf,m,shift=affine_decay_from_log(log_a)
+    levels=[leaf]
+    while m.shape[2]>1:
+        pairs=m.shape[2]//2
+        odd=slice(1,2*pairs,2); even=slice(0,2*pairs,2)
+        m,shift=affine_decay_normalize(m[:,:,odd]*m[:,:,even],shift[:,:,odd]+shift[:,:,even])
+        levels.append(affine_decay_factors(m,shift))
+    return levels
 
 
-def affine_decay_apply(mantissa, shift, x):
-    """Apply a composed decay to the state before its exponent underflows.
+def compose_state_affine(factors, left_hi, left_lo, right_hi, right_lo):
+    """Same compensated pair composition as the vectorized SSD tree."""
+    sh=apply_decay_factors(factors,left_hi)
+    sl=apply_decay_factors(factors,left_lo)
+    h,e=_two_sum(sh,right_hi)
+    return _two_sum(h,(e+sl)+right_lo)
 
-    Each scale is normal FP32. Six base-2**-48 shifts suffice: a finite
-    FP32 state times 2**-288 necessarily rounds to zero.
+
+def affine_lane_prefix(levels, level, highs, lows):
+    """Work-efficient tree over static time lanes, no interleaved state banks.
+
+    Pair independent maps, scan the half-length group, then fill intervening
+    positions. The dependency depth is logarithmic, not a token-serial scan.
     """
-    one=torch.ones_like(mantissa)
-    unit=torch.full_like(mantissa,2.0**-48)
-    pair=torch.full_like(mantissa,2.0**-96)
-    # Fold the first exact power of two into the mantissa. Its minimum
-    # nonzero value is 2**-96, still normal. Three multiplications suffice
-    # for all possible nonzero FP32 results.
-    first=torch.where(shift>=6,torch.zeros_like(mantissa),
-                      mantissa*torch.where(shift>0,unit,one))
-    x=x*first
-    for offset in (1,3):
-        count=(shift-offset).clamp(0,2)
-        x=x*torch.where(count==0,one,torch.where(count==1,unit,pair))
-    return x
+    n=len(highs)
+    if n==1:
+        return highs,lows
+    factors=list(zip(*(f.unbind(2) for f in levels[level])))
+    ph=[];pl=[]
+    for j in range(n//2):
+        i=2*j
+        h,l=compose_state_affine(factors[i+1],highs[i],lows[i],highs[i+1],lows[i+1])
+        ph.append(h);pl.append(l)
+    oh,ol=affine_lane_prefix(levels,level+1,ph,pl)
+    eh=[highs[0]];el=[lows[0]]
+    for j in range(n//2):
+        eh.append(oh[j]);el.append(ol[j])
+        i=2*j+2
+        if i<n:
+            h,l=compose_state_affine(factors[i],oh[j],ol[j],highs[i],lows[i])
+            eh.append(h);el.append(l)
+    return eh,el
 
 
-def affine_state_prefix(a, hi, lo):
-    """Work-efficient parallel prefix of compensated affine maps.
+def affine_bank_prefix(levels,level,h,l):
+    """Keep larger tiles vectorized down to an eight-lane subtree.
 
-    Pair independent maps, scan the half-length group, and fill intervening
-    prefixes concurrently. Each stage stays vectorized across the state
-    bank. Carry normalized decay mantissas and integer shifts for composite
-    maps, but use the native FP32 alpha for individual token transitions.
-    No token-serial recurrence, and no extra persistent state.
+    This is the same prefix tree, not a second mathematical formulation.
+    The static lane microtree bounds compiler graph growth at T=16/32.
     """
-    def compose(ar, shift, left_hi, left_lo, right_hi, right_lo):
-        if shift is None:
-            sh,sl=ar*left_hi,ar*left_lo
-        else:
-            sh=affine_decay_apply(ar,shift,left_hi)
-            sl=affine_decay_apply(ar,shift,left_lo)
-        h,e=_two_sum(sh,right_hi)
-        return _two_sum(h,(e+sl)+right_lo)
-    def scan(raw, m, shift, h, l, leaf):
-        length=h.shape[2]
-        if length==1:
-            return h,l
-        pairs=length//2
-        odd=slice(1,2*pairs,2)
-        even=slice(0,2*pairs,2)
-        ph,pl=compose(raw[:,:,odd],None if leaf else shift[:,:,odd],h[:,:,even],l[:,:,even],h[:,:,odd],l[:,:,odd])
-        pm,ps=affine_decay_normalize(m[:,:,odd]*m[:,:,even],shift[:,:,odd]+shift[:,:,even])
-        oh,ol=scan(pm,pm,ps,ph,pl,False)
-        even_count=(length+1)//2
-        if even_count==1:
-            eh,el=h[:,:,:1],l[:,:,:1]
-        else:
-            nr=slice(2,None,2)
-            nh,nl=compose(raw[:,:,nr],None if leaf else shift[:,:,nr],oh[:,:,:even_count-1],ol[:,:,:even_count-1],h[:,:,nr],l[:,:,nr])
-            eh=torch.cat((h[:,:,:1],nh),2); el=torch.cat((l[:,:,:1],nl),2)
-        rh=torch.stack((eh[:,:,:pairs],oh),dim=3).flatten(2,3)
-        rl=torch.stack((el[:,:,:pairs],ol),dim=3).flatten(2,3)
-        if length%2:
-            rh=torch.cat((rh,eh[:,:,pairs:]),2)
-            rl=torch.cat((rl,el[:,:,pairs:]),2)
-        return rh,rl
-    m,s=affine_decay_normalize(a,torch.zeros_like(a,dtype=torch.int32),steps=3)
-    return scan(a,m,s,hi,lo,True)
+    length=h.shape[2]
+    if length<=8:
+        hi,lo=affine_lane_prefix(levels,level,list(h.unbind(2)),list(l.unbind(2)))
+        return torch.stack(hi,2),torch.stack(lo,2)
+    pairs=length//2
+    odd=slice(1,2*pairs,2); even=slice(0,2*pairs,2)
+    ph,pl=compose_state_affine(tuple(f[:,:,odd] for f in levels[level]),
+                              h[:,:,even],l[:,:,even],h[:,:,odd],l[:,:,odd])
+    oh,ol=affine_bank_prefix(levels,level+1,ph,pl)
+    count=(length+1)//2; nr=slice(2,None,2)
+    nh,nl=compose_state_affine(tuple(f[:,:,nr] for f in levels[level]),
+                              oh[:,:,:count-1],ol[:,:,:count-1],h[:,:,nr],l[:,:,nr])
+    eh=torch.cat((h[:,:,:1],nh),2);el=torch.cat((l[:,:,:1],nl),2)
+    rh=torch.stack((eh[:,:,:pairs],oh),3).flatten(2,3)
+    rl=torch.stack((el[:,:,:pairs],ol),3).flatten(2,3)
+    if length%2:
+        rh=torch.cat((rh,eh[:,:,pairs:]),2);rl=torch.cat((rl,el[:,:,pairs:]),2)
+    return rh,rl
+
+
+def affine_state_prefix(log_a,cur,prev,initial):
+    """State-first parallel affine prefix with one final rounded state bank.
+
+    Rank GEMMs are outside the scan. On the production eight-token tile,
+    the only full bank constructed after them is the rounded output bank.
+    Retain the same high/low compensated arithmetic and logical prefixes.
+    """
+    levels=affine_tree_factors(log_a)
+    first=trapezoid_state_sum(apply_decay_factors(tuple(f[:,:,0] for f in levels[0]),initial),
+                              cur[:,:,0],prev[:,:,0])
+    t=cur.shape[2]
+    if t<=8:
+        currents=cur.unbind(2);previous=prev.unbind(2)
+        hi=[first];lo=[torch.zeros_like(first)]
+        for i in range(1,t):
+            h,l=_two_sum(currents[i],previous[i]);hi.append(h);lo.append(l)
+        hi,lo=affine_lane_prefix(levels,0,hi,lo)
+        return torch.stack([h+l for h,l in zip(hi,lo)],2)
+    h,l=_two_sum(cur[:,:,1:],prev[:,:,1:])
+    h=torch.cat((first[:,:,None],h),2)
+    l=torch.cat((torch.zeros_like(first[:,:,None]),l),2)
+    h,l=affine_bank_prefix(levels,0,h,l)
+    return h+l
+
 
 def parallel_chunk(q, k, v, old_k, old_v, initial, log_a, beta, gamma, mimo_x, *, logical_tokens=None):
     """State-first, parallel affine SSD scan for the Mamba-3 MIMO recurrence.
@@ -168,21 +195,10 @@ def parallel_chunk(q, k, v, old_k, old_v, initial, log_a, beta, gamma, mimo_x, *
         w=mimo_x[head_slice].float()[None,:,None]
         vv=v[:,:,head_slice].float().permute(0,2,1,3).unsqueeze(3)*w
         pv=torch.cat((old_v[:,head_slice].float()[:,:,None,None,:]*w,vv[:,:,:-1]),2)
-        a=log_a[:,:,head_slice].float().transpose(1,2).exp()[...,None,None]
+        a=log_a[:,:,head_slice].float().transpose(1,2)[...,None,None]
         cur=torch.matmul((vv*gamma[:,:,head_slice].float().transpose(1,2)[...,None,None]).transpose(-1,-2),kn)
         prev=torch.matmul((pv*beta[:,:,head_slice].float().transpose(1,2)[...,None,None]).transpose(-1,-2),pk)
-        # Use the same compensated sum as native decode for the boundary.
-        first=trapezoid_state_sum(initial[:,head_slice].float()*a[:,:,0],cur[:,:,0],prev[:,:,0])
-        if t==1:
-            u=first[:,:,None]
-            error=torch.zeros_like(u)
-        else:
-            hi,lo=_two_sum(cur[:,:,1:],prev[:,:,1:])
-            u=torch.cat((first[:,:,None],hi),2)
-            error=torch.cat((torch.zeros_like(first[:,:,None]),lo),2)
-        # Keep the compensated residual through the work-efficient SSD scan.
-        u,error=affine_state_prefix(a,u,error)
-        u=u+error
+        u=affine_state_prefix(a,cur,prev,initial[:,head_slice].float())
         out=torch.matmul(qn,u.transpose(-1,-2))
         outputs.append(out)
         # Select the last *logical* state, not a differently associated
@@ -233,7 +249,9 @@ def parallel_prefill_features(mixer, x, state=None, chunk_size=32, *, chunk_fn=N
     # Match native MIMO prefill: FP32 sigmoid on both signs, before scaling.
     # Computing the complement after rounding can erase the previous-token term.
     trap_logits=rawtrap.float()
-    log_a=a*dt; beta=(-trap_logits).sigmoid()*dt*log_a.exp(); gamma=trap_logits.sigmoid()*dt
+    log_a=a*dt
+    decay,_,_=affine_decay_from_log(log_a)
+    beta=apply_decay_factors(decay,(-trap_logits).sigmoid()*dt); gamma=trap_logits.sigmoid()*dt
     # Use the same rounding order as the recurrent rotary update. Keeping the
     # angle scan independent of the SSD tile partition prevents BF16 Q/K drift.
     increments=rawangle.float().tanh().unsqueeze(2)*dt.unsqueeze(-1)*math.pi

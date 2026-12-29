@@ -198,24 +198,25 @@ def verify_ssd_state_arithmetic(device,dtype,backend,deferred):
 
     # Separate heads exercise the exact-cancellation case and the scaled
     # decay case in one invocation of the same production SSD kernel.
-    q=torch.ones(1,4,4,2,2,dtype=dtype,device='cpu')
-    q[:,:,:,1,1]=0
+    q=torch.ones(1,4,4,3,2,dtype=dtype,device='cpu')
+    q[:,:,:,1:,1]=0
     k=torch.zeros_like(q)
     k[:,0,0,0,0]=-4096.
-    v=torch.ones(1,4,2,1,dtype=dtype,device='cpu')
-    initial=torch.tensor([[[[float(2**24),1.]],[[2.0**100,0.]]]],dtype=torch.float32,device='cpu')
-    log_a=torch.zeros(1,4,2,dtype=torch.float32,device='cpu')
+    v=torch.ones(1,4,3,1,dtype=dtype,device='cpu')
+    initial=torch.tensor([[[[float(2**24),1.]],[[2.0**100,0.]],[[2.0**100,0.]]]],dtype=torch.float32,device='cpu')
+    log_a=torch.zeros(1,4,3,dtype=torch.float32,device='cpu')
     log_a[:,2:,1]=-60.
+    log_a[:,0,2]=-110.
     beta=torch.zeros_like(log_a)
     gamma=torch.zeros_like(log_a)
     gamma[:,0,0]=4096.
-    rank=torch.zeros(2,4,1,dtype=torch.float32,device='cpu')
+    rank=torch.zeros(3,4,1,dtype=torch.float32,device='cpu')
     rank[:,0]=1.
     args=(q,k,v,torch.zeros_like(k[:,0]),torch.zeros_like(v[:,0]),initial,log_a,beta,gamma,rank)
-    expected_decay=(2.0**100*log_a[0,:,1].double().cumsum(0).exp()).float()
-    expected_out=torch.ones(1,4,4,2,1,dtype=torch.float32,device='cpu')
-    expected_out[0,:,:,1,0]=expected_decay[:,None]
-    expected_state=torch.tensor([[[[0.,1.]],[[expected_decay[-1].item(),0.]]]],dtype=torch.float32,device='cpu')
+    expected_decay=(2.0**100*log_a[0,:,1:].double().cumsum(0).exp()).float()
+    expected_out=torch.ones(1,4,4,3,1,dtype=torch.float32,device='cpu')
+    expected_out[0,:,:,1:,0]=expected_decay[:,None,:]
+    expected_state=torch.tensor([[[[0.,1.]],[[expected_decay[-1,0].item(),0.]],[[expected_decay[-1,1].item(),0.]]]],dtype=torch.float32,device='cpu')
     paths=[('eager',parallel_chunk)]
     if backend is not None:
         paths.append(('compiled',compile_inference_graph(parallel_chunk,backend)))
@@ -226,9 +227,9 @@ def verify_ssd_state_arithmetic(device,dtype,backend,deferred):
             out,state=out.cpu(),state.cpu()
             torch.testing.assert_close(out[:,:,:,0],expected_out[:,:,:,0],atol=0,rtol=0,msg=label+' SSD cancellation readout')
             torch.testing.assert_close(state[:,0],expected_state[:,0],atol=0,rtol=0,msg=label+' SSD cancellation state')
-            torch.testing.assert_close(out[:,:,:,1],expected_out[:,:,:,1],atol=0,rtol=1e-5,msg=label+' SSD composed decay readout')
-            torch.testing.assert_close(state[:,1],expected_state[:,1],atol=0,rtol=1e-5,msg=label+' SSD composed decay state')
-    return {'eager':True,'compiled':backend is not None,'cancellation':True,'scaled_decay':True}
+            torch.testing.assert_close(out[:,:,:,1:],expected_out[:,:,:,1:],atol=0,rtol=1e-5,msg=label+' SSD composed and leaf decay readout')
+            torch.testing.assert_close(state[:,1:],expected_state[:,1:],atol=0,rtol=1e-5,msg=label+' SSD composed and leaf decay state')
+    return {'eager':True,'compiled':backend is not None,'cancellation':True,'scaled_decay':True,'leaf_decay':True}
 
 
 @torch.inference_mode()
