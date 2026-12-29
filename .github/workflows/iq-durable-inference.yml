@@ -7,6 +7,8 @@ on:
       - 'experiments/mamba3-csa-hca/runtime/**'
       - 'experiments/mamba3-csa-hca/iq_inference_tpu.ipynb'
       - 'tests/test_iq_durable*.py'
+      - 'tests/test_iq_source_numerics.py'
+      - 'diagnostics/numerical_parity/**'
       - 'tests/test_iq_alternating*.py'
       - 'tests/test_iq_inference_checkpoint.py'
       - '.github/workflows/iq-durable-inference.yml'
@@ -29,14 +31,18 @@ jobs:
       - name: Install runtime-compatible CPU dependencies
         run: |
           python -m pip install torch==2.13.0 --index-url https://download.pytorch.org/whl/cpu
-          python -m pip install huggingface_hub==1.26.1 transformers==5.17.0 hf-xet safetensors numpy sentencepiece psutil ruff
+          python -m pip install huggingface_hub==1.26.1 transformers==5.17.0 hf-xet safetensors numpy sentencepiece psutil ruff pyflakes mypy
           python -m pip check
       - name: Syntax and undefined names
         run: |
-          python -m compileall -q iq_runtime iq_model experiments/mamba3-csa-hca/runtime
+          python -m compileall -q iq_runtime iq_model experiments/mamba3-csa-hca/runtime diagnostics/numerical_parity tests/test_iq_source_numerics.py
           python -m ruff check --select F821,F822,F823 iq_runtime iq_model
+          python -m ruff check --select F,E9 iq_runtime/model.py iq_runtime/qualification.py tests/test_iq_source_numerics.py diagnostics/numerical_parity
+          python -m pyflakes iq_runtime/model.py iq_runtime/qualification.py tests/test_iq_source_numerics.py diagnostics/numerical_parity
+          python -m mypy --check-untyped-defs --follow-imports=silent --ignore-missing-imports iq_runtime/model.py iq_runtime/qualification.py tests/test_iq_source_numerics.py diagnostics/numerical_parity
       - name: Checkpoint and numerical CPU regressions
         run: |
+          python -m unittest tests.test_iq_source_numerics
           python -m unittest discover -s tests -p 'test_iq_durable*.py'
           python -m unittest discover -s tests -p 'test_iq_alternating*.py'
           python -m unittest discover -s tests -p 'test_iq_inference_checkpoint.py'

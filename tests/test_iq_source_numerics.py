@@ -8,7 +8,7 @@ from iq_runtime.cache import (
     chronological_ring_positions, chronological_topk, fixed_ssd_chunk,
     fused_attention_values, stable_topk,
 )
-from iq_runtime.model import parallel_chunk
+from iq_runtime.model import affine_decay_apply, affine_decay_normalize, parallel_chunk
 
 
 class StateFirstTests(unittest.TestCase):
@@ -56,6 +56,69 @@ class StateFirstTests(unittest.TestCase):
         one = torch.tensor(1.)
         large = torch.tensor(float(2**24))
         torch.testing.assert_close(trapezoid_state_sum(large, one, -large), one, atol=0, rtol=0)
+
+    def test_composed_decay_does_not_underflow_before_state_scaling(self):
+        # Each alpha is representable; their FP32 product is zero. The
+        # mathematically correct state is normal FP32, not zero.
+        from tests.test_iq_durable_decay import DecayTests
+        q = torch.ones(1,4,4,1,1)
+        k = torch.zeros_like(q)
+        v = torch.zeros(1,4,1,1)
+        initial = torch.full((1,1,1,1),2.0**100)
+        log_a = torch.tensor([[[0.],[0.],[-60.],[-60.]]])
+        zero = torch.zeros_like(log_a)
+        args = (q,k,v,k[:,0],v[:,0],initial,log_a,zero,zero,
+                torch.ones(1,4,1))
+        self.assertEqual(log_a[:,2:].exp().prod().item(),0.)
+        expected,expected_state = DecayTests.oracle(*args)
+        self.assertGreater(expected_state.item(),torch.finfo(torch.float32).tiny)
+        compiled = torch.compile(parallel_chunk,backend='aot_eager',fullgraph=True,dynamic=False)
+        for fn in (parallel_chunk,compiled):
+            for padded in (False,True):
+                out,state = fixed_ssd_chunk(fn,8,*args) if padded else fn(*args)
+                torch.testing.assert_close(out,expected,atol=0,rtol=3e-7)
+                torch.testing.assert_close(state,expected_state,atol=0,rtol=3e-7)
+
+    def test_decay_scaled_product_across_binary32_exponent_range(self):
+        # Exact power-of-two scaling, including zero, ordinary and
+        # subnormal decays. No FP64 is used in the production implementation.
+        powers = torch.tensor([0,-20,-48,-90,-126,-149])
+        alpha = torch.pow(2.,powers.float())
+        alpha = torch.cat((alpha,torch.zeros(1)))
+        a = alpha[:,None]
+        b = alpha[None,:]
+        m1,s1 = affine_decay_normalize(a,torch.zeros_like(a,dtype=torch.int32),steps=3)
+        m2,s2 = affine_decay_normalize(b,torch.zeros_like(b,dtype=torch.int32),steps=3)
+        m,s = affine_decay_normalize(m1*m2,s1+s2)
+        for exponent in (-100,0,100,125):
+            x = torch.full_like(m,2.0**exponent)
+            actual = affine_decay_apply(m,s,x)
+            expected = (a.double()*b.double()*x.double()).float()
+            torch.testing.assert_close(actual,expected,atol=0,rtol=0)
+
+    def test_bulk_hardware_probe_on_cpu(self):
+        from iq_runtime.qualification import verify_ssd_state_arithmetic
+        for dtype in (torch.bfloat16,torch.float16):
+            result=verify_ssd_state_arithmetic(torch.device('cpu'),dtype,'aot_eager',False)
+            self.assertEqual(result,{'eager':True,'compiled':True,'cancellation':True,'scaled_decay':True})
+
+    @torch.inference_mode()
+    def test_full_production_ssd_geometry_against_fp64_oracle(self):
+        from tests.test_iq_durable_decay import DecayTests
+        g = torch.Generator().manual_seed(314)
+        b,t,r,n,s,p = 1,8,4,64,128,64
+        def bf(*shape):
+            return (torch.randn(shape,generator=g)*.2).bfloat16()
+        args = (
+            bf(b,t,r,n,s), bf(b,t,r,n,s), bf(b,t,n,p), bf(b,r,n,s),
+            bf(b,n,p), torch.randn(b,n,p,s,generator=g)*.2,
+            -torch.rand(b,t,n,generator=g), torch.rand(b,t,n,generator=g)*.1,
+            torch.rand(b,t,n,generator=g)*.1, bf(n,r,p),
+        )
+        actual = parallel_chunk(*args)
+        expected = DecayTests.oracle(*args)
+        for a,e in zip(actual,expected):
+            torch.testing.assert_close(a,e,atol=1e-5,rtol=2e-5)
 
     def test_head_tiling_matches_independent_double_oracle_and_gradients(self):
         from tests.test_iq_durable_decay import DecayTests

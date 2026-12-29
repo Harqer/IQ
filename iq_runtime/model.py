@@ -58,43 +58,83 @@ def migrate_fused_attention(state):
     return cfg,result
 
 
-def affine_state_prefix(a, hi, lo):
-    """Work-efficient parallel prefix of compensated affine state updates.
+def affine_decay_normalize(mantissa, shift, *, steps=1):
+    """Keep a nonzero decay mantissa in [2**-48, 1] and a base-2**-48 shift.
 
-    Adjacent affine maps compose in parallel. Scan the half-size group,
-    then fill the intervening positions concurrently. This needs linear
-    work in the tile length with logarithmic dependency depth.
+    Products of two normalized mantissas cannot underflow in FP32.
+    Powers of two rescale exactly. Three steps cover even the smallest
+    positive FP32 input; subsequent pair compositions need only one.
     """
-    length=hi.shape[2]
-    if length==1:
-        return hi,lo
+    for _ in range(steps):
+        small=(mantissa>0)&(mantissa<2.0**-48)
+        mantissa=mantissa*torch.where(small,torch.full_like(mantissa,2.0**48),torch.ones_like(mantissa))
+        shift=shift+small.to(torch.int32)
+    return mantissa,shift
 
-    def compose(ar, left_hi, left_lo, right_hi, right_lo):
-        h,e=_two_sum(ar*left_hi,right_hi)
-        return _two_sum(h,(e+ar*left_lo)+right_lo)
 
-    pairs=length//2
-    odd=a[:,:,1:2*pairs:2]
-    even=a[:,:,0:2*pairs:2]
-    ph,pl=compose(odd,hi[:,:,0:2*pairs:2],lo[:,:,0:2*pairs:2],
-                  hi[:,:,1:2*pairs:2],lo[:,:,1:2*pairs:2])
-    odd_hi,odd_lo=affine_state_prefix(odd*even,ph,pl)
-    # State at any noninitial even position uses its preceding odd prefix.
-    even_count=(length+1)//2
-    if even_count==1:
-        even_hi,even_lo=hi[:,:,:1],lo[:,:,:1]
-    else:
-        eh,el=compose(a[:,:,2::2],odd_hi[:,:,:even_count-1],
-                      odd_lo[:,:,:even_count-1],hi[:,:,2::2],lo[:,:,2::2])
-        even_hi=torch.cat((hi[:,:,:1],eh),2)
-        even_lo=torch.cat((lo[:,:,:1],el),2)
-    out_hi=torch.stack((even_hi[:,:,:pairs],odd_hi),dim=3).flatten(2,3)
-    out_lo=torch.stack((even_lo[:,:,:pairs],odd_lo),dim=3).flatten(2,3)
-    if length%2:
-        out_hi=torch.cat((out_hi,even_hi[:,:,pairs:]),2)
-        out_lo=torch.cat((out_lo,even_lo[:,:,pairs:]),2)
-    return out_hi,out_lo
+def affine_decay_apply(mantissa, shift, x):
+    """Apply a composed decay to the state before its exponent underflows.
 
+    Each scale is normal FP32. Six base-2**-48 shifts suffice: a finite
+    FP32 state times 2**-288 necessarily rounds to zero.
+    """
+    one=torch.ones_like(mantissa)
+    unit=torch.full_like(mantissa,2.0**-48)
+    pair=torch.full_like(mantissa,2.0**-96)
+    # Fold the first exact power of two into the mantissa. Its minimum
+    # nonzero value is 2**-96, still normal. Three multiplications suffice
+    # for all possible nonzero FP32 results.
+    first=torch.where(shift>=6,torch.zeros_like(mantissa),
+                      mantissa*torch.where(shift>0,unit,one))
+    x=x*first
+    for offset in (1,3):
+        count=(shift-offset).clamp(0,2)
+        x=x*torch.where(count==0,one,torch.where(count==1,unit,pair))
+    return x
+
+
+def affine_state_prefix(a, hi, lo):
+    """Work-efficient parallel prefix of compensated affine maps.
+
+    Pair independent maps, scan the half-length group, and fill intervening
+    prefixes concurrently. Each stage stays vectorized across the state
+    bank. Carry normalized decay mantissas and integer shifts for composite
+    maps, but use the native FP32 alpha for individual token transitions.
+    No token-serial recurrence, and no extra persistent state.
+    """
+    def compose(ar, shift, left_hi, left_lo, right_hi, right_lo):
+        if shift is None:
+            sh,sl=ar*left_hi,ar*left_lo
+        else:
+            sh=affine_decay_apply(ar,shift,left_hi)
+            sl=affine_decay_apply(ar,shift,left_lo)
+        h,e=_two_sum(sh,right_hi)
+        return _two_sum(h,(e+sl)+right_lo)
+    def scan(raw, m, shift, h, l, leaf):
+        length=h.shape[2]
+        if length==1:
+            return h,l
+        pairs=length//2
+        odd=slice(1,2*pairs,2)
+        even=slice(0,2*pairs,2)
+        ph,pl=compose(raw[:,:,odd],None if leaf else shift[:,:,odd],h[:,:,even],l[:,:,even],h[:,:,odd],l[:,:,odd])
+        pm,ps=affine_decay_normalize(m[:,:,odd]*m[:,:,even],shift[:,:,odd]+shift[:,:,even])
+        oh,ol=scan(pm,pm,ps,ph,pl,False)
+        even_count=(length+1)//2
+        if even_count==1:
+            eh,el=h[:,:,:1],l[:,:,:1]
+        else:
+            nr=slice(2,None,2)
+            nh,nl=compose(raw[:,:,nr],None if leaf else shift[:,:,nr],oh[:,:,:even_count-1],ol[:,:,:even_count-1],h[:,:,nr],l[:,:,nr])
+            eh=torch.cat((h[:,:,:1],nh),2); el=torch.cat((l[:,:,:1],nl),2)
+        rh=torch.stack((eh[:,:,:pairs],oh),dim=3).flatten(2,3)
+        rl=torch.stack((el[:,:,:pairs],ol),dim=3).flatten(2,3)
+        if length%2:
+            rh=torch.cat((rh,eh[:,:,pairs:]),2)
+            rl=torch.cat((rl,el[:,:,pairs:]),2)
+        return rh,rl
+    m,s=affine_decay_normalize(a,torch.zeros_like(a,dtype=torch.int32),steps=3)
+    return scan(a,m,s,hi,lo,True)
 
 def parallel_chunk(q, k, v, old_k, old_v, initial, log_a, beta, gamma, mimo_x, *, logical_tokens=None):
     """State-first, parallel affine SSD scan for the Mamba-3 MIMO recurrence.

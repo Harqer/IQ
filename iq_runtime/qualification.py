@@ -191,6 +191,47 @@ def verify_residual_rms_norm(device, dtype, backend, deferred):
 
 
 @torch.inference_mode()
+def verify_ssd_state_arithmetic(device,dtype,backend,deferred):
+    """One packed cancellation/underflow gate before recovering any weights."""
+    from .backend import compile_inference_graph
+    from .model import parallel_chunk
+
+    # Separate heads exercise the exact-cancellation case and the scaled
+    # decay case in one invocation of the same production SSD kernel.
+    q=torch.ones(1,4,4,2,2,dtype=dtype,device='cpu')
+    q[:,:,:,1,1]=0
+    k=torch.zeros_like(q)
+    k[:,0,0,0,0]=-4096.
+    v=torch.ones(1,4,2,1,dtype=dtype,device='cpu')
+    initial=torch.tensor([[[[float(2**24),1.]],[[2.0**100,0.]]]],dtype=torch.float32,device='cpu')
+    log_a=torch.zeros(1,4,2,dtype=torch.float32,device='cpu')
+    log_a[:,2:,1]=-60.
+    beta=torch.zeros_like(log_a)
+    gamma=torch.zeros_like(log_a)
+    gamma[:,0,0]=4096.
+    rank=torch.zeros(2,4,1,dtype=torch.float32,device='cpu')
+    rank[:,0]=1.
+    args=(q,k,v,torch.zeros_like(k[:,0]),torch.zeros_like(v[:,0]),initial,log_a,beta,gamma,rank)
+    expected_decay=(2.0**100*log_a[0,:,1].double().cumsum(0).exp()).float()
+    expected_out=torch.ones(1,4,4,2,1,dtype=torch.float32,device='cpu')
+    expected_out[0,:,:,1,0]=expected_decay[:,None]
+    expected_state=torch.tensor([[[[0.,1.]],[[expected_decay[-1].item(),0.]]]],dtype=torch.float32,device='cpu')
+    paths=[('eager',parallel_chunk)]
+    if backend is not None:
+        paths.append(('compiled',compile_inference_graph(parallel_chunk,backend)))
+    with eager_scope(device,deferred),precision_scope(device),torch.autocast(device_type=device.type,enabled=False):
+        operands=tuple(x.to(device) for x in args)
+        for label,fn in paths:
+            out,state=fn(*operands)
+            out,state=out.cpu(),state.cpu()
+            torch.testing.assert_close(out[:,:,:,0],expected_out[:,:,:,0],atol=0,rtol=0,msg=label+' SSD cancellation readout')
+            torch.testing.assert_close(state[:,0],expected_state[:,0],atol=0,rtol=0,msg=label+' SSD cancellation state')
+            torch.testing.assert_close(out[:,:,:,1],expected_out[:,:,:,1],atol=0,rtol=1e-5,msg=label+' SSD composed decay readout')
+            torch.testing.assert_close(state[:,1],expected_state[:,1],atol=0,rtol=1e-5,msg=label+' SSD composed decay state')
+    return {'eager':True,'compiled':backend is not None,'cancellation':True,'scaled_decay':True}
+
+
+@torch.inference_mode()
 def verify_mamba_prefill_graph(device,dtype,policy,atol,rtol):
     """Exercise the real compiled prefill entry points before checkpoint download."""
     from types import SimpleNamespace
