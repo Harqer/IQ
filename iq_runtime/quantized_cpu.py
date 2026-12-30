@@ -48,6 +48,6 @@ def smoke_mamba(model, prefill, state_type, attention_layers):
     state=state_type.create(1,b.mixer.config,device='cpu',kv_dtype=torch.float32)
     y,state=prefill(b.mixer,x,state,chunk_size=8)
     z,state=recurrent_step(b.mixer,x[:,:1],state)
-    if y.shape!=x.shape or z.shape!=x[:,:1].shape or not all(bool(torch.isfinite(t).all()) for t in (y,z,state.angle,state.ssm,state.ssm_low,state.k,state.v)):
+    if y.shape!=x.shape or z.shape!=x[:,:1].shape or not all(bool(torch.isfinite(t).all()) for t in (y,z,state.angle,state.angle_low,state.ssm,state.ssm_low,state.k,state.v)):
         raise RuntimeError('Packed recurrent prefill/decode smoke test failed')
     return {'layer':b.i,'prefill_tokens':2,'decode_tokens':1,'finite':True,'quality_qualified':False}

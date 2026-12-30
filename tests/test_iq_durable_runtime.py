@@ -93,14 +93,16 @@ class PermanentRuntimeTests(unittest.TestCase):
             state=torch.zeros((1,2,2),device=device)
             dt=torch.ones((1,2),device=device)
             bias=torch.zeros((4,2,8),device=device)
-            a,b,angle=_rotary_qk_step_cpu(q,q,state,state,dt,bias,bias)
+            a,b,angle,low=_rotary_qk_step_cpu(q,q,state,state,state,dt,bias,bias)
             self.assertEqual(a.device.type,device)
             self.assertEqual(b.device.type,device)
             self.assertEqual(angle.device.type,device)
+            self.assertEqual(low.device.type,device)
             if device=='cpu':
                 torch.testing.assert_close(a,q)
                 torch.testing.assert_close(b,q)
                 torch.testing.assert_close(angle,state)
+                torch.testing.assert_close(low,state)
 
 if __name__=='__main__':
     torch.set_num_threads(1)

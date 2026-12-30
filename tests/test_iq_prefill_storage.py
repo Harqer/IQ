@@ -84,7 +84,7 @@ class PrefillStorageTests(unittest.TestCase):
         self.assertEqual(len(projection_calls), 10)
         self.assertEqual(feature_calls[-1].shape[1], 6)
         torch.testing.assert_close(actual, expected, rtol=0, atol=0)
-        for name in ("angle", "ssm", "k", "v"):
+        for name in ("angle", "angle_low", "ssm", "ssm_low", "k", "v"):
             torch.testing.assert_close(
                 getattr(actual_state, name), getattr(expected_state, name),
                 rtol=0, atol=0,

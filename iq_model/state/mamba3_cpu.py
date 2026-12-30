@@ -24,7 +24,8 @@ the `mamba_ssm/` prefix (those URLs 404); the real paths at that commit are:
   stored k/v states), D skip, silu(z) gating, mimo_o reduction.
 - `mamba_ssm/ops/triton/mamba3/mamba3_mimo_rotary_step.py:239-324`
   `apply_rotary_qk_inference_reference` — halved-branch rotary ported
-  verbatim: angle_state += tanh(angle_proj) * dt * pi (fp32 angle cache,
+  with the same mathematical rotation, using compensated half-turn state
+  instead of an unbounded FP32 radian sum: angle += tanh(angle_proj) * dt (
   kernel computes tanh in fp32, :70-76), bias_q=C_bias/bias_k=B_bias
   permuted (R,N,S) (modules/mamba3.py:357-358), cos=1/sin=0 identity
   padding beyond the rotary range (:300-322).
@@ -73,8 +74,14 @@ import torch.nn.functional as F
 from torch import nn
 
 from ..norm import _two_sum, rms_norm_fp32
-from .ssd_decay import (affine_decay_from_log, compose_state_affine,
-                        canonical_softplus, heavy_tail_activation, trapezoid_coefficients)
+from .rotary_phase import phase_advance, phase_sincos, rotary_increment
+from .ssd_decay import (
+    affine_decay_from_log,
+    canonical_softplus,
+    compose_state_affine,
+    heavy_tail_activation,
+    trapezoid_coefficients,
+)
 
 MAMBA3_CPU_SOURCE_COMMIT = "e9594ce1c732d97440f0332fdc43170a2294dbfa"
 
@@ -164,11 +171,13 @@ class CPUMamba3State:
     """Decode state with a nonlearned FP32 roundoff residual for the SSM.
 
     The mathematical state is ssm + ssm_low; ssm is the rounded readout
-    lane. Both words must cross every chunk/session boundary. The upstream
+    lane. Rotary phase is likewise carried as two FP32 half-turn words.
+    Both word pairs must cross every chunk/session boundary. The upstream
     parameter shapes and learned state dimension are unchanged.
     """
 
-    angle: torch.Tensor
+    angle: torch.Tensor  # high word, half-turns
+    angle_low: torch.Tensor  # low word, half-turns
     ssm: torch.Tensor
     k: torch.Tensor
     v: torch.Tensor
@@ -196,6 +205,10 @@ class CPUMamba3State:
                 device=device,
                 dtype=torch.float32,
             ),
+            angle_low=zeros(
+                (batch, config.nheads, config.num_rope_angles),
+                device=device, dtype=torch.float32,
+            ),
             ssm=zeros(
                 (batch, config.nheads, config.headdim, config.d_state),
                 device=device,
@@ -220,6 +233,7 @@ class CPUMamba3State:
     def clone_state(self) -> CPUMamba3State:
         return CPUMamba3State(
             angle=self.angle.detach().clone(),
+            angle_low=self.angle_low.detach().clone(),
             ssm=self.ssm.detach().clone(),
             ssm_low=self.ssm_low.detach().clone(),
             k=self.k.detach().clone(),
@@ -228,11 +242,36 @@ class CPUMamba3State:
 
     def drop_state(self) -> CPUMamba3State:
         self.angle.zero_()
+        self.angle_low.zero_()
         self.ssm.zero_()
         self.ssm_low.zero_()
         self.k.zero_()
         self.v.zero_()
         return self
+
+
+
+def project_mamba_inputs(projection: nn.Linear, x: torch.Tensor) -> torch.Tensor:
+    """Use one fixed GEMM row geometry for input to the recurrent equations.
+
+    BF16 GEMV and GEMM can round different products at the same midpoint.
+    IQ's eight-token SSD tile already supplies eight rows; pad only tails
+    (including decode), never add logical recurrence steps. Preserve the
+    learned matrix, dtype, autograd and token ordering.
+    """
+    rows = 8
+    flat = x.reshape(-1, x.shape[-1])
+    count = flat.shape[0]
+    if count == 0:
+        return projection(x)
+    parts = []
+    for start in range(0, count, rows):
+        piece = flat[start:start+rows]
+        if piece.shape[0] != rows:
+            piece = F.pad(piece, (0, 0, 0, rows-piece.shape[0]))
+        parts.append(projection(piece))
+    projected = parts[0] if len(parts) == 1 else torch.cat(parts, 0)
+    return projected[:count].reshape(*x.shape[:-1], projection.out_features)
 
 
 def trapezoid_state_sum(base: torch.Tensor, current: torch.Tensor, previous: torch.Tensor) -> torch.Tensor:
@@ -284,11 +323,12 @@ def _rotary_qk_step_cpu(
     q: torch.Tensor,
     k: torch.Tensor,
     angle_state: torch.Tensor,
+    angle_low: torch.Tensor,
     angle_proj: torch.Tensor,
     dt: torch.Tensor,
     bias_q: torch.Tensor,
     bias_k: torch.Tensor,
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     """Halved-branch decode rotary, ported from
     ops/triton/mamba3/mamba3_mimo_rotary_step.py:239-324
     apply_rotary_qk_inference_reference (rotate_pairwise=False is the MIMO
@@ -297,21 +337,20 @@ def _rotary_qk_step_cpu(
     :70-76). Outputs are cast back to the input dtype like the kernel's
     empty_like buffers (rotary file :198-199).
     """
-    batch, rank, nheads, dim = q.shape
+    _, rank, _, dim = q.shape
     rotary_dim = angle_state.shape[-1] * 2
     out_dtype_q = q.dtype
     out_dtype_k = k.dtype
-    angle_proj = torch.tanh(angle_proj.to(torch.float32))
-    angle = angle_state + angle_proj * dt[:, :, None] * math.pi
-    angle_state_new = angle
-    angle = angle.unsqueeze(1).expand(-1, rank, -1, -1)
+    inc_hi, inc_lo = rotary_increment(angle_proj, dt[:, :, None])
+    angle_state_new, angle_low_new = phase_advance(angle_state, angle_low, inc_hi, inc_lo)
+    cos, sin = phase_sincos(angle_state_new, angle_low_new)
+    cos = cos.unsqueeze(1).expand(-1, rank, -1, -1)
+    sin = sin.unsqueeze(1).expand(-1, rank, -1, -1)
 
     q = q.to(torch.float32) + bias_q[None, :, :, :]
     k = k.to(torch.float32) + bias_k[None, :, :, :]
 
     half = dim // 2
-    cos = torch.cos(angle)
-    sin = torch.sin(angle)
     rdim_half = rotary_dim // 2
     if half > rdim_half:
         pad_shape = list(cos.shape)
@@ -327,7 +366,7 @@ def _rotary_qk_step_cpu(
     ko1 = k0 * sin + k1 * cos
     q_out = torch.cat([qo0, qo1], dim=-1).to(out_dtype_q)
     k_out = torch.cat([ko0, ko1], dim=-1).to(out_dtype_k)
-    return q_out, k_out, angle_state_new
+    return q_out, k_out, angle_state_new, angle_low_new
 
 
 class _RMSNormCPU(nn.Module):
@@ -478,7 +517,7 @@ class _Mamba3MIMOCore(nn.Module):
         d_state = config.d_state
         rank = config.mimo_rank
 
-        zxBCdtAtrap = self.in_proj(u)
+        zxBCdtAtrap = project_mamba_inputs(self.in_proj, u)
         z, x, b, c, dd_dt, dd_a, trap_raw, angles_raw = torch.split(
             zxBCdtAtrap,
             [
@@ -507,10 +546,11 @@ class _Mamba3MIMOCore(nn.Module):
         z4 = z.reshape(batch, nheads, headdim)
         angles = angles_raw.unsqueeze(1).expand(-1, nheads, -1)
 
-        q, k_rot, angle_state_new = _rotary_qk_step_cpu(
+        q, k_rot, angle_state_new, angle_low_new = _rotary_qk_step_cpu(
             q=c_n,
             k=b_n,
             angle_state=state.angle,
+            angle_low=state.angle_low,
             angle_proj=angles,
             dt=dt,
             bias_q=self.C_bias.permute(1, 0, 2),
@@ -562,6 +602,7 @@ class _Mamba3MIMOCore(nn.Module):
 
         new_state_obj = CPUMamba3State(
             angle=angle_state_new,
+            angle_low=angle_low_new,
             ssm=new_state,
             ssm_low=new_low,
             k=nxt_k,
@@ -636,6 +677,7 @@ class Mamba3CPU(nn.Module):
         if state is not None:
             expected = {
                 "angle": (x_b.shape[0], self.config.nheads, self.config.num_rope_angles),
+                "angle_low": (x_b.shape[0], self.config.nheads, self.config.num_rope_angles),
                 "ssm": (x_b.shape[0], self.config.nheads, self.config.headdim, self.config.d_state),
                 "ssm_low": (x_b.shape[0], self.config.nheads, self.config.headdim, self.config.d_state),
                 "k": (x_b.shape[0], self.config.mimo_rank, self.config.nheads, self.config.d_state),
@@ -647,10 +689,10 @@ class Mamba3CPU(nn.Module):
                     raise ValueError(
                         f"Mamba3CPU state.{name} must have shape {shape}, got {actual}"
                     )
-            for name in ("angle", "ssm", "ssm_low"):
+            for name in ("angle", "angle_low", "ssm", "ssm_low"):
                 if getattr(state, name).dtype != torch.float32:
                     raise ValueError(f"Mamba3CPU state.{name} must be FP32")
-            for name in ("angle", "ssm", "ssm_low", "k", "v"):
+            for name in ("angle", "angle_low", "ssm", "ssm_low", "k", "v"):
                 if getattr(state, name).device != x_b.device:
                     raise Mamba3CPURuntimeError(
                         f"Mamba3CPU state.{name} device {getattr(state, name).device} "

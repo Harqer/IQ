@@ -56,7 +56,7 @@ def test_bf16_checkpoint_mimo_factors_prefill_and_decode(outproj_norm: bool) -> 
     assert torch.isfinite(mixed_decode).all()
     torch.testing.assert_close(mixed_prefill, float_prefill, rtol=0, atol=0)
     torch.testing.assert_close(mixed_decode, float_decode, rtol=0, atol=0)
-    for name in ("angle", "ssm", "k", "v"):
+    for name in ("angle", "angle_low", "ssm", "ssm_low", "k", "v"):
         torch.testing.assert_close(
             getattr(mixed_state, name), getattr(float_state, name),
             rtol=0, atol=0,

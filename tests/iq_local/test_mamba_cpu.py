@@ -240,6 +240,8 @@ def _naive_prefill(
 def _states_to_float(state: CPUMamba3State) -> dict:
     return {
         "angle": state.angle.detach().clone(),
+        "angle_low": state.angle_low.detach().clone(),
+        "ssm_low": state.ssm_low.detach().clone(),
         "ssm": state.ssm.detach().clone(),
         "k": state.k.detach().clone(),
         "v": state.v.detach().clone(),
@@ -342,7 +344,7 @@ def test_parity_oracle_matches_naive_recurrence():
     y_ref, state_ref = _naive_prefill(x, params, init)
 
     y_diff = (y_port.float() - y_ref.float()).abs().max().item()
-    angle_diff = (state_port.angle - state_ref["angle"]).abs().max().item()
+    angle_diff = (torch.remainder((state_port.angle.double() + state_port.angle_low.double()) * math.pi - state_ref["angle"].double() + math.pi, 2 * math.pi) - math.pi).abs().max().item()
     ssm_diff = (state_port.ssm - state_ref["ssm"]).abs().max().item()
     k_diff = (state_port.k.float() - state_ref["k"].float()).abs().max().item()
     v_diff = (state_port.v.float() - state_ref["v"].float()).abs().max().item()
@@ -407,29 +409,29 @@ def test_clone_drop_state_roundtrip():
     assert state.ssm.abs().sum() > 0
 
     cloned = state.clone_state()
-    for field in ("angle", "ssm", "k", "v"):
+    for field in ("angle", "angle_low", "ssm", "ssm_low", "k", "v"):
         assert torch.equal(getattr(state, field), getattr(cloned, field))
 
     y_original, state_original = model.step(x, state)
     y_cloned, state_cloned = model.step(x, cloned)
     assert torch.equal(y_original, y_cloned)
-    for field in ("angle", "ssm", "k", "v"):
+    for field in ("angle", "angle_low", "ssm", "ssm_low", "k", "v"):
         assert torch.equal(
             getattr(state_original, field), getattr(state_cloned, field)
         )
 
     snapshot = {
         field: getattr(state, field).clone()
-        for field in ("angle", "ssm", "k", "v")
+        for field in ("angle", "angle_low", "ssm", "ssm_low", "k", "v")
     }
     cloned.angle += 1.0
     assert not torch.equal(cloned.angle, snapshot["angle"])
-    for field in ("angle", "ssm", "k", "v"):
+    for field in ("angle", "angle_low", "ssm", "ssm_low", "k", "v"):
         assert torch.equal(getattr(state, field), snapshot[field])
 
     fresh = CPUMamba3State.create(batch=2, config=config)
     dropped = state.clone_state().drop_state()
-    for field in ("angle", "ssm", "k", "v"):
+    for field in ("angle", "angle_low", "ssm", "ssm_low", "k", "v"):
         assert torch.equal(getattr(dropped, field), getattr(fresh, field))
 
     y_fresh, _ = model.step(x, fresh)

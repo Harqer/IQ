@@ -85,7 +85,7 @@ def recurrent_step(mixer, x, state):
 # The existing core is the authority for the recurrent equations. Keep a
 # stable session-owned allocation rather than replacing it with views/clones.
 def store_recurrent_state(dst, src):
-    for key in ('angle','ssm','ssm_low','k','v'):
+    for key in ('angle','angle_low','ssm','ssm_low','k','v'):
         a,b=getattr(dst,key),getattr(src,key)
         if a.shape!=b.shape or a.dtype!=b.dtype or a.device!=b.device:
             raise RuntimeError('recurrent cache contract changed: '+key)
@@ -473,7 +473,7 @@ def cache_budget(model, capacity, dtype, attention_layers):
                 if overlap: total += rate*dim*8
         else:
             c = b.mixer.config
-            total += 4*c.nheads*(c.num_rope_angles+2*c.headdim*c.d_state) + size*c.nheads*(c.mimo_rank*c.d_state+c.headdim)
+            total += 4*c.nheads*(2*c.num_rope_angles+2*c.headdim*c.d_state) + size*c.nheads*(c.mimo_rank*c.d_state+c.headdim)
     return total
 
 def fixed_ssd_chunk(fn, size, q, k, v, old_k, old_v, initial, log_a, beta, gamma, mimo_x, initial_low=None):
@@ -552,7 +552,7 @@ class IQSession:
     def bytes(self):
         total=0
         for state in self.states.values():
-            total+=state.bytes() if isinstance(state,AttentionCache) else sum(v.numel()*v.element_size() for v in (state.angle,state.ssm,state.ssm_low,state.k,state.v))
+            total+=state.bytes() if isinstance(state,AttentionCache) else sum(v.numel()*v.element_size() for v in (state.angle,state.angle_low,state.ssm,state.ssm_low,state.k,state.v))
         return total
 
     def close(self): self.valid=False; self.states.clear(); self.mamba_steps.clear(); self.mamba_decode=None; self.attention_decode=None; self.parallel_prefill=None; self.mamba_prefill_tile=None; self.mamba_prefill_features=None; self.mamba_prefill_projection=None; self.mamba_prefill_mlp=None

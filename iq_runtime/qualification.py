@@ -3,6 +3,7 @@ import copy
 import torch
 from .cache import dense_mamba_decode, dense_attention_decode, dense_mamba_prefill_features, dense_mamba_prefill_projection, prefill_mamba_block, residual_mlp, fixed_ssd_chunk
 from .backend import eager_scope, precision_scope
+from iq_model.state.rotary_phase import phase_difference
 from iq_model.norm import rms_norm_fp32
 
 
@@ -34,7 +35,9 @@ def qualify_decode_block(session,block,residual,check):
         eager=dense_mamba_decode(block,residual,a,step,session.dtype)
         production=session.mamba_decode(block,residual,b,step,session.dtype)
         check(label+'_output',production,eager)
-        for key in ('angle','ssm','ssm_low','k','v'):
+        delta=phase_difference(b.angle,b.angle_low,a.angle,a.angle_low)
+        check(label+'_angle',delta,torch.zeros_like(delta))
+        for key in ('ssm','ssm_low','k','v'):
             check(label+'_'+key,getattr(b,key),getattr(a,key))
     else:
         a,b=_clone_cache(state),_clone_cache(state)
@@ -289,16 +292,22 @@ def verify_mamba_prefill_graph(device,dtype,policy,atol,rtol):
         ids=list(range(1,length+1))
         actual=compiled.run(ids).cpu(); expected=eager.run(ids).cpu()
         torch.testing.assert_close(actual,expected,atol=atol,rtol=rtol)
-        for name in ('angle','ssm','ssm_low','k','v'):
-            a=getattr(compiled.states[1],name).cpu(); b=getattr(eager.states[1],name).cpu()
+        ca,ea=compiled.states[1],eager.states[1]
+        delta=phase_difference(ca.angle.cpu(),ca.angle_low.cpu(),ea.angle.cpu(),ea.angle_low.cpu())
+        torch.testing.assert_close(delta,torch.zeros_like(delta),atol=atol,rtol=0)
+        for name in ('ssm','ssm_low','k','v'):
+            a=getattr(ca,name).cpu(); b=getattr(ea,name).cpu()
             if not torch.isfinite(a).all() or not torch.isfinite(b).all():
                 raise FloatingPointError('nonfinite prefill startup state: '+name)
             torch.testing.assert_close(a,b,atol=atol,rtol=rtol)
-        if compiled.pos!=length or compiled.states[1].ssm.dtype!=torch.float32 or compiled.states[1].angle.dtype!=torch.float32:
+        if compiled.pos!=length or compiled.states[1].ssm.dtype!=torch.float32 or compiled.states[1].angle.dtype!=torch.float32 or compiled.states[1].angle_low.dtype!=torch.float32:
             raise RuntimeError('compiled Mamba prefill startup state contract failed')
         torch.testing.assert_close(compiled.run([length+1]).cpu(),eager.run([length+1]).cpu(),atol=atol,rtol=rtol)
-        for name in ('angle','ssm','ssm_low','k','v'):
-            a=getattr(compiled.states[1],name).cpu(); b=getattr(eager.states[1],name).cpu()
+        ca,ea=compiled.states[1],eager.states[1]
+        delta=phase_difference(ca.angle.cpu(),ca.angle_low.cpu(),ea.angle.cpu(),ea.angle_low.cpu())
+        torch.testing.assert_close(delta,torch.zeros_like(delta),atol=atol,rtol=0)
+        for name in ('ssm','ssm_low','k','v'):
+            a=getattr(ca,name).cpu(); b=getattr(ea,name).cpu()
             if not torch.isfinite(a).all() or not torch.isfinite(b).all():
                 raise FloatingPointError('nonfinite decode startup state: '+name)
             torch.testing.assert_close(a,b,atol=atol,rtol=rtol)

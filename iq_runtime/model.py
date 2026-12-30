@@ -1,5 +1,5 @@
 """Shared IQ construction and alternating compressed-attention training/inference oracles."""
-import copy, hashlib, inspect, math, json, re
+import copy, hashlib, inspect, json, re
 from pathlib import Path
 import torch
 from torch import nn
@@ -9,6 +9,7 @@ from transformers import AutoTokenizer
 from huggingface_hub import hf_hub_download
 from .config import LAYERS, ATTENTION_MODES, CSA_LAYERS, ARCHITECTURE, SCHEMA
 from .cache import fp32_einsum, chronological_topk, fused_attention_values
+from iq_model.state.rotary_phase import phase_sincos, rotary_increment, rotary_phase_prefix
 from iq_model.norm import _two_product, _two_sum, rms_norm_fp32
 from iq_model.state.ssd_decay import (
     affine_decay_normalize,
@@ -224,27 +225,12 @@ def mimo_rank_contract(gated, weight):
     with torch.autocast(device_type=gated.device.type,enabled=False):
         return torch.einsum('btrnp,rnp->btnp',gated.float(),weight.float())
 
-def rotary_phase_prefix(initial: torch.Tensor, increments: torch.Tensor) -> torch.Tensor:
-    """Apply the decode FP32 phase recurrence at every token of a prefill tile.
-
-    Adding a cumsum to a nonzero start is not partition-invariant in floating
-    point. The serial dependency is only the small rotary phase, not the SSD
-    state or its MIMO contractions; all batch/head/angle lanes stay parallel.
-    """
-    current = initial
-    phases = []
-    for increment in increments.unbind(dim=1):
-        current = current + increment
-        phases.append(current)
-    return torch.stack(phases, dim=1)
-
-
 def parallel_prefill_features(mixer, x, state=None, chunk_size=32, *, chunk_fn=None):
     """Candidate for IQ's Mamba3CPU checkpoint-compatible module on TPU/CUDA.
     Preserve native CUDA MIMO when already available. No CPU fallback.
     The chunk loop is bounded; the affine state scan has logarithmic depth.
     """
-    from iq_model.state.mamba3_cpu import CPUMamba3State
+    from iq_model.state.mamba3_cpu import CPUMamba3State, project_mamba_inputs
     c=mixer.core; cfg=mixer.config
     if chunk_fn is None: chunk_fn=parallel_chunk
     b,t,d=x.shape
@@ -253,7 +239,7 @@ def parallel_prefill_features(mixer, x, state=None, chunk_size=32, *, chunk_fn=N
     if state is None:
         state=CPUMamba3State.create(batch=b,config=cfg,device=x.device,kv_dtype=x.dtype)
     n,p,s,r=cfg.nheads,cfg.headdim,cfg.d_state,cfg.mimo_rank
-    z,v,bk,cq,rawdt,rawa,rawtrap,rawangle=c.in_proj(x).split([c.d_inner,c.d_inner,s*r,s*r,n,n,n,c.num_rope_angles],-1)
+    z,v,bk,cq,rawdt,rawa,rawtrap,rawangle=project_mamba_inputs(c.in_proj,x).split([c.d_inner,c.d_inner,s*r,s*r,n,n,n,c.num_rope_angles],-1)
     a=-heavy_tail_activation(rawa.float())
     a=a.clamp_max(-1e-4)
     dt=canonical_softplus(rawdt.float()+c.dt_bias)
@@ -262,10 +248,13 @@ def parallel_prefill_features(mixer, x, state=None, chunk_size=32, *, chunk_fn=N
     trap_logits=rawtrap.float()
     log_a=a*dt
     beta,gamma=trapezoid_coefficients(log_a,dt,trap_logits)
-    # Use the same rounding order as the recurrent rotary update. Keeping the
-    # angle scan independent of the SSD tile partition prevents BF16 Q/K drift.
-    increments=rawangle.float().tanh().unsqueeze(2)*dt.unsqueeze(-1)*math.pi
-    angles=rotary_phase_prefix(state.angle,increments)
+    # Shared compensated, modular phase update; no unbounded radian sum.
+    increments, increments_low = rotary_increment(rawangle.unsqueeze(2), dt.unsqueeze(-1))
+    angles, angles_low = rotary_phase_prefix(state.angle, state.angle_low, increments, increments_low)
+    cos, sin = phase_sincos(angles, angles_low)
+    cos, sin = cos.unsqueeze(2), sin.unsqueeze(2)
+    pad=s//2-angles.shape[-1]
+    if pad: cos=F.pad(cos,(0,pad),value=1); sin=F.pad(sin,(0,pad),value=0)
     # TorchTPU compiled backward requires a compact, zero-offset value lane.
     # Pack it once for all consumers, preserving autograd and the BF16 cast.
     v=v.reshape(b,t,n,p).clone(memory_format=torch.contiguous_format)
@@ -274,9 +263,6 @@ def parallel_prefill_features(mixer, x, state=None, chunk_size=32, *, chunk_fn=N
         y=norm(raw.reshape(b,t,r,1,s)).expand(-1,-1,-1,n,-1)
         dtype=y.dtype
         y=y.float()+bias.permute(1,0,2)[None,None]
-        cos=angles.cos().unsqueeze(2); sin=angles.sin().unsqueeze(2)
-        pad=s//2-angles.shape[-1]
-        if pad: cos=F.pad(cos,(0,pad),value=1); sin=F.pad(sin,(0,pad),value=0)
         u,w=y.chunk(2,-1)
         return torch.cat((u*cos-w*sin,w*cos+u*sin),-1).to(dtype)
     q=rotate(cq,c.C_norm,c.C_bias); k=rotate(bk,c.B_norm,c.B_bias)
@@ -306,7 +292,7 @@ def parallel_prefill_features(mixer, x, state=None, chunk_size=32, *, chunk_fn=N
         zg=z.float().unsqueeze(2)*c.mimo_z.permute(1,0,2).float()[None,None]
         y=mimo_rank_contract(o*zg*zg.sigmoid(),c.mimo_o.permute(1,0,2).float())
     # The rank contraction must finish in FP32 before the projection cast.
-    return y.reshape(b,t,c.d_inner),CPUMamba3State(angle=angles[:,-1].clone(memory_format=torch.contiguous_format),ssm=ss,k=pk,v=pv,ssm_low=low)
+    return y.reshape(b,t,c.d_inner),CPUMamba3State(angle=angles[:,-1].clone(memory_format=torch.contiguous_format),angle_low=angles_low[:,-1].clone(memory_format=torch.contiguous_format),ssm=ss,k=pk,v=pv,ssm_low=low)
 
 def project_mamba_features(mixer, features, dtype):
     return mixer.core.out_proj(features.to(dtype))

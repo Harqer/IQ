@@ -52,7 +52,7 @@ if SETTINGS.mode=='inference' and TARGET!='cpu_int8':
                     durable.publish('session',SESSION_KEY,resumed_tokens,path,{'run_id':RUN_ID,'position':session.pos,'complete':resumed_tokens==len(PARITY_RECORD['verified_ids']),'tokens_sha256':identity(generated)})
                     path.unlink(missing_ok=True)
                 elif saved:
-                    snap=read_session(durable.fetch(saved,WORK/'session-recovery.pt'),SESSION_KEY,ids,PARITY_RECORD['verified_ids'],MAX_NEW_TOKENS)
+                    snap=read_session(durable.fetch(saved,WORK/'session-recovery.pt'),SESSION_KEY,ids,PARITY_RECORD['verified_ids'],MAX_NEW_TOKENS,max_bytes=cache_bytes+16*1024**2)
                     if saved['sequence']!=len(snap['generated']) or saved['metadata']['tokens_sha256']!=identity(snap['generated']): raise RuntimeError('Saved token identity does not match commit')
                     restore_session(session,snap)
                     generated=list(snap['generated']); records=list(snap['records']); resumed_tokens=len(generated); recovery_mode='native_cache'

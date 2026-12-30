@@ -48,7 +48,7 @@ class PrefillCompilationTests(unittest.TestCase):
                         compiled=new('aot_eager')
                     self.assertEqual([c.args[0] for c in compile.call_args_list],[dense_mamba_prefill_features,dense_mamba_prefill_projection,residual_mlp])
                     eager=new(None)
-                    addresses={i: tuple(getattr(st,k).data_ptr() for k in ('angle','ssm','k','v')) for i,st in compiled.states.items()}
+                    addresses={i: tuple(getattr(st,k).data_ptr() for k in ('angle','angle_low','ssm','ssm_low','k','v')) for i,st in compiled.states.items()}
                     ids=list(range(1,length+1))
                     try:
                         expected=eager.run(ids); actual=compiled.run(ids)
@@ -57,11 +57,11 @@ class PrefillCompilationTests(unittest.TestCase):
                         torch.testing.assert_close(actual,expected,atol=.005 if dtype==torch.bfloat16 else 1e-5,rtol=.01 if dtype==torch.bfloat16 else 2e-5)
                         self.assertEqual(compiled.pos,length)
                         for i in addresses:
-                            for k in ('angle','ssm','k','v'):
+                            for k in ('angle','angle_low','ssm','ssm_low','k','v'):
                                 a,b=getattr(compiled.states[i],k),getattr(eager.states[i],k)
                                 self.assertEqual(a.dtype,b.dtype)
                                 torch.testing.assert_close(a,b,atol=1e-5,rtol=2e-5)
-                            self.assertEqual(addresses[i],tuple(getattr(compiled.states[i],k).data_ptr() for k in ('angle','ssm','k','v')))
+                            self.assertEqual(addresses[i],tuple(getattr(compiled.states[i],k).data_ptr() for k in ('angle','angle_low','ssm','ssm_low','k','v')))
                             self.assertEqual(compiled.states[i].ssm.dtype,torch.float32)
                             self.assertEqual(compiled.states[i].angle.dtype,torch.float32)
                         # Both sessions must consume the real final-token state.
@@ -80,7 +80,7 @@ class PrefillCompilationTests(unittest.TestCase):
         torch.manual_seed(9)
         residual=torch.randn(1,13,16)*.1
         initial=CPUMamba3State.create(1,cfg,device='cpu',kv_dtype=dtype)
-        for key in ('angle','ssm','k','v'):
+        for key in ('angle','angle_low','ssm','ssm_low','k','v'):
             getattr(initial,key).normal_(std=.1)
         actual_state=initial.clone_state()
         padded=functools.partial(parallel_prefill_features,chunk_fn=functools.partial(fixed_ssd_chunk,parallel_chunk,8))
@@ -99,7 +99,7 @@ class PrefillCompilationTests(unittest.TestCase):
         a,g=F.linear(F.rms_norm(ref_residual,(16,),block.norm2_weight,eps=1e-5),block.mlp_fc1_weight).chunk(2,-1)
         expected=ref_residual+F.linear(a*F.silu(g),block.mlp_fc2_weight)
         torch.testing.assert_close(actual,expected,atol=1e-5,rtol=2e-5)
-        for key in ('angle','ssm','k','v'):
+        for key in ('angle','angle_low','ssm','ssm_low','k','v'):
             torch.testing.assert_close(getattr(actual_state,key),getattr(state,key),atol=1e-5,rtol=2e-5)
         torch.compiler.reset()
 
@@ -150,7 +150,7 @@ class PrefillCompilationTests(unittest.TestCase):
                 a,b=compiled.run(seq),eager.run(seq)
                 torch.testing.assert_close(a,b,atol=0,rtol=0)
                 for i in compiled.states:
-                    for k in ('angle','ssm','k','v'):
+                    for k in ('angle','angle_low','ssm','ssm_low','k','v'):
                         torch.testing.assert_close(getattr(compiled.states[i],k),getattr(eager.states[i],k),atol=0,rtol=0)
         finally:
             compiled.close();eager.close();torch.compiler.reset()

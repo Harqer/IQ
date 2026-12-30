@@ -94,22 +94,60 @@ def slots(session):
                     v=getattr(comp,field)
                     if v is not None: yield f'{layer}.{name}.{field}',v
         else:
-            for field in ('angle','ssm','ssm_low','k','v'): yield f'{layer}.{field}',getattr(state,field)
+            for field in ('angle','angle_low','ssm','ssm_low','k','v'): yield f'{layer}.{field}',getattr(state,field)
+
+def write_session_archive(data, path):
+    """Losslessly compress inactive-session tensors, not the active recurrence.
+
+    Keep the ordinary PyTorch ZIP if deflation cannot reduce its size. Stream
+    archive members through bounded buffers and publish only the complete file.
+    """
+    import torch
+    path=Path(path)
+    with tempfile.TemporaryDirectory(dir=path.parent) as tmp:
+        raw=Path(tmp)/'raw.pt'
+        packed=Path(tmp)/'packed.pt'
+        torch.save(data,raw)
+        with zipfile.ZipFile(raw) as src, zipfile.ZipFile(
+            packed,'w',compression=zipfile.ZIP_DEFLATED,compresslevel=1,
+        ) as dst:
+            for item in src.infolist():
+                with src.open(item) as inp, dst.open(item.filename,'w',force_zip64=True) as out:
+                    shutil.copyfileobj(inp,out,1024*1024)
+        selected=packed if packed.stat().st_size<raw.stat().st_size else raw
+        selected.replace(path)
+
+
+def load_session_archive(path, max_bytes):
+    """Bound expanded storage before passing the weights-only ZIP to Torch."""
+    import torch
+    if type(max_bytes) is not int or max_bytes<=0:
+        raise ValueError('invalid session archive budget')
+    with zipfile.ZipFile(path) as archive:
+        names=set()
+        total=0
+        for item in archive.infolist():
+            total+=item.file_size
+            if (item.filename in names or item.is_dir()
+                or item.compress_type not in (zipfile.ZIP_STORED,zipfile.ZIP_DEFLATED)
+                or total>max_bytes):
+                raise ValueError('invalid or oversized session archive')
+            names.add(item.filename)
+    return torch.load(path,map_location='cpu',weights_only=True)
+
 
 def save_session(session,ids,generated,records,key,path):
-    import torch
     if not session.valid or not generated or session.pos!=len(ids)+len(generated)-1: raise ValueError('session boundary mismatch')
     from .cache import AttentionCache
     for state in session.states.values():
         if isinstance(state,AttentionCache):
             if state.pos!=session.pos or any((c.count,c.tail)!=divmod(session.pos,c.rate) for _,c in state.compressors()): raise ValueError('attention cache position mismatch')
-    data={'schema':1,'key':key,'position':session.pos,'capacity':session.capacity,'generated':list(generated),'records':list(records),'tensors':{k:v.detach().to('cpu',copy=True) for k,v in slots(session)}}
-    torch.save(data,path)
+    data={'schema':1,'phase_format':'half-turn-pair-fp32-v1','key':key,'position':session.pos,'capacity':session.capacity,'generated':list(generated),'records':list(records),'tensors':{k:v.detach().to('cpu',copy=True) for k,v in slots(session)}}
+    write_session_archive(data,path)
 
-def read_session(path,key,ids,verified,maximum):
-    import torch
-    d=torch.load(path,map_location='cpu',weights_only=True)
-    if not isinstance(d,dict): raise ValueError('invalid saved session')
+def read_session(path,key,ids,verified,maximum,*,max_bytes):
+    d=load_session_archive(path,max_bytes)
+    if not isinstance(d,dict) or d.get('phase_format')!='half-turn-pair-fp32-v1': raise ValueError('invalid saved session')
     g,records=validate_progress(d,key,ids,verified,maximum)
     if d.get('position')!=len(ids)+len(g)-1 or d.get('capacity')!=len(ids)+maximum or not isinstance(d.get('tensors'),dict): raise ValueError('saved cache boundary mismatch')
     return d
