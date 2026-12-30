@@ -5,6 +5,7 @@ import json
 from pathlib import Path
 import tempfile
 import unittest
+from typing import Any
 from unittest.mock import Mock
 
 import torch
@@ -51,10 +52,10 @@ class InferenceCheckpointTests(unittest.TestCase):
             for static in (False,True):
                 cache=AttentionCache(m,258,torch.device('cpu'),torch.float32)
                 self.assertEqual({name for name,_ in cache.compressors()},{'csa','index','hca'})
-                out=[cache.prefill(m,x[:,:126])]; n=cache.bytes()
+                out=[cache.prefill(m,x[:,:126])]
                 for token in x[:,126:].split(1,dim=1): out.append(cache.decode(m,token) if static else cache.forward(m,token))
                 torch.testing.assert_close(torch.cat(out,1),actual,atol=2e-6,rtol=2e-5)
-                self.assertEqual(cache.bytes(),n)
+                self.assertEqual(cache.bytes(),cache.expected_bytes(cache.pos)); cache.check_storage()
             m.train()
             with self.assertRaisesRegex(RuntimeError,'inference-only'): m(x,q,target,retrieval)
 
@@ -81,7 +82,7 @@ class InferenceCheckpointTests(unittest.TestCase):
             manifest=dict(schema=10,step=MIN_STEP,tokens_seen=positions(MIN_STEP),training_sha256=h,path='donor.pt')
             api=Mock()
             api.download_bucket_files.side_effect=lambda bucket,files,**kw: Path(files[0][1]).write_bytes(blob.read_bytes())
-            ns=dict(SETTINGS=Settings(inference_checkpoint_schema=10),ARTIFACTS=root,api=api,INFERENCE_MANIFEST=manifest,BUCKET='fixture',torch=torch,event=Mock(),begin_cell=Mock(),finish_cell=Mock(),stage=lambda _:contextlib.nullcontext())
+            ns: dict[str, Any]=dict(SETTINGS=Settings(inference_checkpoint_schema=10),ARTIFACTS=root,api=api,INFERENCE_MANIFEST=manifest,BUCKET='fixture',torch=torch,event=Mock(),begin_cell=Mock(),finish_cell=Mock(),stage=lambda _:contextlib.nullcontext())
             stage=Path(__file__).resolve().parents[1]/'experiments/mamba3-csa-hca/runtime/stages/04_checkpoint.py'
             exec(compile(stage.read_bytes(),str(stage),'exec'),ns)
             self.assertEqual(set(ns['state']),{'schema','config','attention'})

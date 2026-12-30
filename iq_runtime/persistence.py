@@ -90,7 +90,8 @@ def slots(session):
         if isinstance(state,AttentionCache):
             yield f'{layer}.local',state.local
             for name,comp in state.compressors():
-                for field in ('pool','pending_k','pending_g','prev_k','prev_g'):
+                yield f'{layer}.{name}.pool',comp.values()
+                for field in ('pending_k','pending_g','prev_k','prev_g'):
                     v=getattr(comp,field)
                     if v is not None: yield f'{layer}.{name}.{field}',v
         else:
@@ -141,13 +142,14 @@ def save_session(session,ids,generated,records,key,path):
     from .cache import AttentionCache
     for state in session.states.values():
         if isinstance(state,AttentionCache):
+            state.check_storage()
             if state.pos!=session.pos or any((c.count,c.tail)!=divmod(session.pos,c.rate) for _,c in state.compressors()): raise ValueError('attention cache position mismatch')
-    data={'schema':1,'phase_format':'half-turn-pair-fp32-v1','key':key,'position':session.pos,'capacity':session.capacity,'generated':list(generated),'records':list(records),'tensors':{k:v.detach().to('cpu',copy=True) for k,v in slots(session)}}
+    data={'schema':1,'phase_format':'half-turn-pair-fp32-v1','attention_format':'logical-summary-rows-v1','key':key,'position':session.pos,'capacity':session.capacity,'generated':list(generated),'records':list(records),'tensors':{k:v.detach().to('cpu',copy=True) for k,v in slots(session)}}
     write_session_archive(data,path)
 
 def read_session(path,key,ids,verified,maximum,*,max_bytes):
     d=load_session_archive(path,max_bytes)
-    if not isinstance(d,dict) or d.get('phase_format')!='half-turn-pair-fp32-v1': raise ValueError('invalid saved session')
+    if not isinstance(d,dict) or d.get('phase_format')!='half-turn-pair-fp32-v1' or d.get('attention_format') not in (None,'logical-summary-rows-v1'): raise ValueError('invalid saved session')
     g,records=validate_progress(d,key,ids,verified,maximum)
     if d.get('position')!=len(ids)+len(g)-1 or d.get('capacity')!=len(ids)+maximum or not isinstance(d.get('tensors'),dict): raise ValueError('saved cache boundary mismatch')
     return d
@@ -157,19 +159,49 @@ def restore_session(session,data):
     from .cache import AttentionCache
     if not session.valid or session.pos or session.capacity!=data['capacity']: raise ValueError('restore requires empty compatible session')
     dst=dict(slots(session)); src=data['tensors']; pos=data['position']
-    if set(dst)!=set(src) or not 0<pos<=session.capacity: raise ValueError('cache structure mismatch')
+    if data.get('attention_format') not in (None,'logical-summary-rows-v1'): raise ValueError('invalid attention cache format')
+    if set(dst)!=set(src) or type(pos) is not int or not 0<pos<=session.capacity: raise ValueError('cache structure mismatch')
+    pools={}
+    for layer,state in session.states.items():
+        if isinstance(state,AttentionCache):
+            if state.pos or state.capacity<pos:
+                raise ValueError('invalid saved attention position')
+            for name,comp in state.compressors():
+                if comp.count or comp.tail or comp.bank.used or comp.bank.pages or comp.pool is not None:
+                    raise ValueError('restore requires empty compressor')
+                pools[f'{layer}.{name}.pool']=comp
+    # Validate every tensor and the position-derived logical shape before
+    # allocating or copying any state. Old dense snapshots can be restored
+    # only when their unused suffix really contains initialized zero slots.
+    normalized={}
     for k,v in dst.items():
         t=src[k]
-        if not torch.is_tensor(t) or t.shape!=v.shape or t.dtype!=v.dtype or t.layout!=torch.strided: raise ValueError('cache tensor mismatch '+k)
+        shape=v.shape
+        if k in pools:
+            comp=pools[k]; count=pos//comp.rate
+            shape=(1,count,comp.dim)
+            if (data.get('attention_format') is None and torch.is_tensor(t)
+                and t.layout==torch.strided and t.dtype==v.dtype
+                and t.shape==(1,comp.bank.capacity,comp.dim)):
+                if not bool((t[:,count:]==0).all()):
+                    raise ValueError('invalid unused cache slots '+k)
+                t=t[:,:count]
+        if not torch.is_tensor(t) or t.shape!=shape or t.dtype!=v.dtype or t.layout!=torch.strided: raise ValueError('cache tensor mismatch '+k)
         good=(torch.isfinite(t) | torch.isneginf(t)) if k.endswith('.prev_g') else torch.isfinite(t)
         if not bool(good.all()): raise ValueError('invalid cache tensor '+k)
+        normalized[k]=t
     try:
         with torch.inference_mode():
-            for k,v in dst.items(): v.copy_(src[k])
+            for k,v in dst.items():
+                if k in pools:
+                    pools[k].bank.write(0,normalized[k])
+                else:
+                    v.copy_(normalized[k])
             for s in session.states.values():
                 if isinstance(s,AttentionCache):
                     s.pos=pos
                     for _,c in s.compressors(): c.count,c.tail=divmod(pos,c.rate)
+                    s.check_storage()
             session.pos=pos
     except BaseException:
         session.close(); raise

@@ -1,5 +1,5 @@
 """Inference-only cache for separate IQ CSA/HCA attention layers.
-Single request, batch=1, fixed capacity, append-only, no speculative rollback.
+Single request, batch=1, bounded logical capacity, page-backed append-only history.
 No model weights, new learned parameters, or hosted inference dependencies.
 """
 import torch
@@ -214,11 +214,109 @@ def select_token(logits):
     return int(chosen),logprob
 
 
+SUMMARY_PAGE_ROWS = 256
+
+
+class SummaryPages:
+    """Resident compressed rows, allocated in independent bounded pages.
+
+    Logical offsets are unchanged by allocation. No historical page is moved,
+    evicted, quantized or resized. The existing attention contractions consume
+    a contiguous chronological view (temporary, not persistent).
+    """
+    def __init__(self, capacity: int, dim: int, device: torch.device,
+                 dtype: torch.dtype, page_rows: int = SUMMARY_PAGE_ROWS):
+        if (any(type(v) is not int for v in (capacity,dim,page_rows))
+            or capacity < 0 or dim <= 0 or page_rows <= 0):
+            raise ValueError("invalid summary page geometry")
+        self.capacity, self.dim, self.page_rows = capacity, dim, page_rows
+        self.device, self.dtype = device, dtype
+        self.element_size = torch.empty((), dtype=dtype).element_size()
+        self.pages: list[torch.Tensor] = []
+        self.used = 0
+
+    def resident_rows(self, count: int) -> int:
+        if type(count) is not int or not 0 <= count <= self.capacity:
+            raise ValueError("compressor capacity exceeded")
+        return min(self.capacity, ((count + self.page_rows - 1) // self.page_rows) * self.page_rows)
+
+    def reserve(self, count: int) -> None:
+        rows = self.resident_rows(count)
+        needed = (rows + self.page_rows - 1) // self.page_rows
+        while len(self.pages) < needed:
+            start = len(self.pages) * self.page_rows
+            self.pages.append(torch.zeros((1, min(self.page_rows, self.capacity - start), self.dim),
+                                          device=self.device, dtype=self.dtype))
+
+    def write(self, start: int, rows: torch.Tensor) -> None:
+        if rows.ndim != 3 or rows.shape[0] != 1 or rows.shape[2] != self.dim or rows.dtype != self.dtype:
+            raise ValueError("invalid summary rows")
+        end = start + rows.shape[1]
+        if type(start) is not int or not 0 <= start <= end <= self.capacity:
+            raise ValueError("compressor capacity exceeded")
+        if start != self.used:
+            raise ValueError("summary write must append at the committed boundary")
+        self.reserve(end)
+        offset = 0
+        while start < end:
+            page, slot = divmod(start, self.page_rows)
+            n = min(end - start, self.pages[page].shape[1] - slot)
+            self.pages[page][:, slot:slot+n].copy_(rows[:, offset:offset+n])
+            start += n
+            offset += n
+        self.used = end
+
+    def values(self, count: int) -> torch.Tensor:
+        self.resident_rows(count)
+        if count > self.used:
+            raise RuntimeError("summary rows not committed")
+        if count == 0:
+            return torch.empty((1, 0, self.dim), device=self.device, dtype=self.dtype)
+        n = (count + self.page_rows - 1) // self.page_rows
+        tail = count - (n - 1) * self.page_rows
+        if n == 1:
+            return self.pages[0][:, :tail]
+        return torch.cat((*self.pages[:n-1], self.pages[n-1][:, :tail]), dim=1)
+
+    def stage(self, count: int) -> torch.Tensor:
+        """Fixed-capacity transient bank for the unchanged compiled graph.
+
+        Shape does not depend on page count; no recompile at page boundaries.
+        Copy valid history only, then zero the masked unused suffix. The graph
+        writes at most one new row, which is committed back by the caller.
+        """
+        self.resident_rows(count)
+        if count != self.used:
+            raise RuntimeError("static summary boundary mismatch")
+        if len(self.pages) == 1 and self.pages[0].shape[1] == self.capacity:
+            # The single page is already the exact static graph geometry.
+            return self.pages[0]
+        out = torch.empty((1, self.capacity, self.dim), device=self.device, dtype=self.dtype)
+        offset = 0
+        for page in self.pages:
+            n = min(count - offset, page.shape[1])
+            if n <= 0:
+                break
+            out[:, offset:offset+n].copy_(page[:, :n])
+            offset += n
+        if offset != count:
+            raise RuntimeError("summary pages not resident")
+        out[:,count:].zero_()
+        return out
+
+    def bytes(self) -> int:
+        return sum(p.numel() * p.element_size() for p in self.pages)
+
+    def expected_bytes(self, count: int) -> int:
+        return self.resident_rows(count) * self.dim * self.element_size
+
+
 class CompressorCache:
-    def __init__(self, rate, dim, capacity, device, dtype, overlap):
+    def __init__(self, rate, dim, capacity, device, dtype, overlap, *, page_rows=SUMMARY_PAGE_ROWS):
         self.rate, self.dim, self.overlap = rate, dim, overlap
         width = dim * (2 if overlap else 1)
-        self.pool = torch.zeros((1, capacity//rate, dim), device=device, dtype=dtype)
+        self.bank = SummaryPages(capacity//rate, dim, device, dtype, page_rows)
+        self.pool: torch.Tensor | None = None  # transient static-graph staging only
         self.pending_k = torch.zeros((1, rate, width), device=device, dtype=torch.float32)
         self.pending_g = torch.zeros((1, rate, width), device=device, dtype=torch.float32)
         self.prev_k = torch.zeros((1, rate, dim), device=device, dtype=torch.float32) if overlap else None
@@ -230,7 +328,7 @@ class CompressorCache:
         if self.count or self.tail:
             raise RuntimeError('compressor already initialized')
         count=summaries.shape[1]
-        if count>self.pool.shape[1] or summaries.dtype!=self.pool.dtype:
+        if count>self.bank.capacity or summaries.dtype!=self.bank.dtype:
             raise ValueError('invalid prefill summaries')
         if (pending_k is None)!=(pending_g is None):
             raise ValueError('incomplete pending projections')
@@ -243,7 +341,7 @@ class CompressorCache:
                 raise ValueError('missing overlap boundary')
             self.prev_k.copy_(previous_k)
             self.prev_g.copy_(previous_g)
-        self.pool[:,:count].copy_(summaries)
+        self.bank.write(0,summaries)
         if tail:
             self.pending_k[:,:tail].copy_(pending_k)
             self.pending_g[:,:tail].copy_(pending_g)
@@ -265,7 +363,7 @@ class CompressorCache:
             k = torch.cat((self.pending_k[:, :self.tail], kv), dim=1) if self.tail else kv
             g = torch.cat((self.pending_g[:, :self.tail], gate.float()), dim=1) if self.tail else gate.float()
         n, tail = divmod(k.shape[1], r)
-        if self.count+n > self.pool.shape[1]: raise ValueError('compressor capacity exceeded')
+        if self.count+n > self.bank.capacity: raise ValueError('compressor capacity exceeded')
         if n:
             kfull = k[:, :n*r].reshape(1,n,r,-1)
             gfull = g[:, :n*r].reshape_as(kfull) + bias.float()
@@ -277,9 +375,9 @@ class CompressorCache:
                 self.prev_k.copy_(k0[:,-1]); self.prev_g.copy_(g0[:,-1])
             else:
                 kk,gg = kfull,gfull
-            summary = norm(compression_pool(kk,gg,2,self.pool.dtype))
+            summary = norm(compression_pool(kk,gg,2,self.bank.dtype))
             pos = torch.arange(self.count,self.count+n,device=kv.device)*r
-            self.pool[:,self.count:self.count+n].copy_(rope(summary,pos))
+            self.bank.write(self.count,rope(summary,pos))
             self.count += n
         if tail:
             self.pending_k[:,:tail].copy_(k[:,n*r:]); self.pending_g[:,:tail].copy_(g[:,n*r:])
@@ -288,6 +386,7 @@ class CompressorCache:
 
     def static_append(self, kv, gate, bias, norm, rope, pos, emit):
         r, d = self.rate, self.dim
+        assert self.pool is not None
         slot=(pos % r).reshape(1)
         self.pending_k.index_copy_(1,slot,kv.float())
         self.pending_g.index_copy_(1,slot,gate.float())
@@ -304,10 +403,30 @@ class CompressorCache:
             group=(pos//r).reshape(1)
             self.pool.index_copy_(1,group,rope(summary,group*r))
 
-    def values(self): return self.pool[:,:self.count]
+    def values(self):
+        return self.bank.values(self.count)
+
+    def prepare_static(self):
+        if self.pool is not None:
+            raise RuntimeError("static staging already active")
+        self.pool = self.bank.stage(self.count)
+
+    def finish_static(self, next_count):
+        if self.pool is None or next_count not in (self.count, self.count + 1):
+            raise RuntimeError("invalid static cache commit")
+        if next_count > self.count:
+            # Source may already be the sole physical page; copying the same
+            # row is harmless and keeps one append/commit invariant.
+            self.bank.write(self.count, self.pool[:, self.count:next_count])
+        self.pool = None
+
+    def fixed_bytes(self):
+        return sum(t.numel()*t.element_size() for t in
+                   (self.pending_k, self.pending_g, self.prev_k, self.prev_g) if t is not None)
+
 
 class AttentionCache:
-    def __init__(self, mixer, capacity, device, dtype):
+    def __init__(self, mixer, capacity, device, dtype, *, page_rows=SUMMARY_PAGE_ROWS):
         z = mixer.core.config
         if z.direct_token_indexer or z.normalize_candidate_nonrotary_only:
             raise ValueError('unsupported compressed attention configuration')
@@ -315,9 +434,9 @@ class AttentionCache:
         self.local = torch.zeros((1,self.window,z.head_dim),device=device,dtype=dtype)
         self.mode=mixer.mode
         if self.mode not in ('csa','hca','fused'): raise ValueError('invalid attention mode')
-        self.csa = CompressorCache(z.csa_compress_rate,z.head_dim,capacity,device,dtype,True) if self.mode!='hca' else None
-        self.index = CompressorCache(z.csa_compress_rate,z.index_head_dim,capacity,device,dtype,True) if self.mode!='hca' else None
-        self.hca = CompressorCache(z.hca_compress_rate,z.head_dim,capacity,device,dtype,False) if self.mode!='csa' else None
+        self.csa = CompressorCache(z.csa_compress_rate,z.head_dim,capacity,device,dtype,True,page_rows=page_rows) if self.mode!='hca' else None
+        self.index = CompressorCache(z.csa_compress_rate,z.index_head_dim,capacity,device,dtype,True,page_rows=page_rows) if self.mode!='hca' else None
+        self.hca = CompressorCache(z.hca_compress_rate,z.head_dim,capacity,device,dtype,False,page_rows=page_rows) if self.mode!='csa' else None
 
     def compressors(self):
         return tuple((name,comp) for name,comp in (('csa',self.csa),('index',self.index),('hca',self.hca)) if comp is not None)
@@ -415,12 +534,15 @@ class AttentionCache:
             self.hca.static_append(compression_project(kv,x),compression_project(gate,x),bias,norm,m.rope,p,emit_hca)
         slots=chronological_ring_positions(p,self.window,x.device)
         keys=self.local.index_select(1,slots)
+        if self.hca is not None:
+            assert self.hca.pool is not None
         hca=self.hca.pool if self.hca is not None else local[:,:0]
+        assert hca is not None
         if self.csa is None:
             selected=local[:,None,:0]
             valid=torch.zeros((1,1,0),device=x.device,dtype=torch.bool)
         else:
-            assert self.index is not None
+            assert self.index is not None and self.index.pool is not None and self.csa.pool is not None
             ik=self.index.pool
             allowed=torch.arange(ik.shape[1],device=x.device)<(p+1)//z.csa_compress_rate
             if ik.shape[1]>z.index_topk:
@@ -442,20 +564,68 @@ class AttentionCache:
         p=torch.tensor([self.pos],device=x.device,dtype=torch.long)
         ec,eh=self.emits()
         fn=compiled if compiled is not None else self.static_decode
-        y=fn(m,x,p,ec,eh)
-        self.advance()
-        return y
+        self.prepare_static()
+        try:
+            y=fn(m,x,p,ec,eh)
+            self.advance()
+            return y
+        finally:
+            self.release_static()
+
+    def prepare_static(self):
+        if self.pos >= self.capacity:
+            raise ValueError("attention capacity exceeded")
+        try:
+            for _,comp in self.compressors():
+                comp.prepare_static()
+        except BaseException:
+            self.release_static()
+            raise
+
+    def release_static(self):
+        for _,comp in self.compressors():
+            comp.pool = None
 
     def advance(self):
-        self.pos+=1
         for _,comp in self.compressors():
-            comp.count,comp.tail=divmod(self.pos,comp.rate)
+            count,tail=divmod(self.pos+1,comp.rate)
+            comp.finish_static(count)
+            comp.count,comp.tail=count,tail
+        self.pos+=1
 
     def bytes(self):
-        tensors=[self.local]
-        for _,comp in self.compressors():
-            tensors += [v for v in vars(comp).values() if torch.is_tensor(v)]
-        return sum(v.numel()*v.element_size() for v in tensors)
+        return self.local.numel()*self.local.element_size() + sum(
+            comp.fixed_bytes()+comp.bank.bytes() for _,comp in self.compressors())
+
+    def expected_bytes(self, position):
+        if not 0<=position<=self.capacity:
+            raise ValueError("invalid cache position")
+        return self.local.numel()*self.local.element_size() + sum(
+            comp.fixed_bytes()+comp.bank.expected_bytes(position//comp.rate)
+            for _,comp in self.compressors())
+
+    def check_storage(self):
+        if any((comp.count,comp.tail)!=divmod(self.pos,comp.rate)
+               or comp.bank.used!=comp.count or comp.pool is not None
+               for _,comp in self.compressors()) or self.bytes()!=self.expected_bytes(self.pos):
+            raise RuntimeError("attention page accounting mismatch")
+
+def attention_bank_geometry(mixer):
+    z=mixer.core.config
+    geometry: list[tuple[int,int,bool]]=[]
+    if mixer.mode!='hca':
+        geometry.extend(((z.csa_compress_rate,z.head_dim,True),(z.csa_compress_rate,z.index_head_dim,True)))
+    if mixer.mode!='csa':
+        geometry.append((z.hca_compress_rate,z.head_dim,False))
+    return geometry
+
+
+def attention_staging_budget(model, capacity, dtype, attention_layers):
+    """Conservative one-layer dense scratch bound; not persistent cache."""
+    size=torch.empty((),dtype=dtype).element_size()
+    return max((sum(capacity//rate*dim*size for rate,dim,_ in attention_bank_geometry(b.mixer))
+                for b in model.blocks if b.i in attention_layers),default=0)
+
 
 def cache_budget(model, capacity, dtype, attention_layers):
     size = torch.empty((), dtype=dtype).element_size()
@@ -464,11 +634,7 @@ def cache_budget(model, capacity, dtype, attention_layers):
         if b.i in attention_layers:
             z = b.mixer.core.config
             total += z.sliding_window*z.head_dim*size
-            mode=b.mixer.mode
-            geometry: list[tuple[int,int,bool]]=[]
-            if mode!='hca': geometry.extend(((z.csa_compress_rate,z.head_dim,True),(z.csa_compress_rate,z.index_head_dim,True)))
-            if mode!='csa': geometry.append((z.hca_compress_rate,z.head_dim,False))
-            for rate,dim,overlap in geometry:
+            for rate,dim,overlap in attention_bank_geometry(b.mixer):
                 total += capacity//rate*dim*size + rate*dim*(2 if overlap else 1)*8
                 if overlap: total += rate*dim*8
         else:
@@ -534,7 +700,8 @@ class IQSession:
         expected=cache_budget(model,alloc_capacity,dtype,self.attention_layers)
         if device.type=='cuda':
             free,_=torch.cuda.mem_get_info(device)
-            if expected > free: raise MemoryError(f'cache needs {expected} bytes; free VRAM {free}')
+            staging=attention_staging_budget(model,alloc_capacity,dtype,self.attention_layers)
+            if expected+staging > free: raise MemoryError(f'cache and staging need {expected+staging} bytes; free VRAM {free}')
         for b in model.blocks:
             if b.i in self.attention_layers:
                 if alloc_capacity>b.mixer.core.config.max_position_embeddings: raise ValueError('capacity exceeds architecture')
@@ -546,14 +713,25 @@ class IQSession:
                     step=type(b.mixer.core).step_features
                     self.mamba_steps[b.i]=step
 
-        if self.bytes()!=expected: raise RuntimeError("cache allocation accounting mismatch")
-        self.allocated_bytes=expected
+        self.allocated_bytes=expected  # maximum admitted resident bytes, not preallocated
+        self.check_storage()
 
     def bytes(self):
         total=0
         for state in self.states.values():
             total+=state.bytes() if isinstance(state,AttentionCache) else sum(v.numel()*v.element_size() for v in (state.angle,state.angle_low,state.ssm,state.ssm_low,state.k,state.v))
         return total
+
+    def check_storage(self):
+        expected=self.allocated_bytes
+        for state in self.states.values():
+            if isinstance(state,AttentionCache):
+                if state.pos!=self.pos:
+                    raise RuntimeError("attention position contract violated")
+                state.check_storage()
+                expected-=state.expected_bytes(state.capacity)-state.expected_bytes(state.pos)
+        if self.bytes()!=expected:
+            raise RuntimeError("cache allocation accounting mismatch")
 
     def close(self): self.valid=False; self.states.clear(); self.mamba_steps.clear(); self.mamba_decode=None; self.attention_decode=None; self.parallel_prefill=None; self.mamba_prefill_tile=None; self.mamba_prefill_features=None; self.mamba_prefill_projection=None; self.mamba_prefill_mlp=None
 
@@ -590,9 +768,13 @@ class IQSession:
                         p=torch.tensor([state.pos],device=self.device,dtype=torch.long)
                         ec,eh=state.emits()
                         if state.pos!=self.pos or state.pos>=state.capacity: raise RuntimeError('attention position contract violated')
-                        with precision_scope(self.device,self.attention_precision):
-                            x=self.attention_decode(b,x,state,p,ec,eh,self.dtype)
-                        state.advance()
+                        state.prepare_static()
+                        try:
+                            with precision_scope(self.device,self.attention_precision):
+                                x=self.attention_decode(b,x,state,p,ec,eh,self.dtype)
+                            state.advance()
+                        finally:
+                            state.release_static()
                         if observer is not None: observer(b,residual,x)
                         if self.trace:
                             if check_finite and not torch.isfinite(x).all().item(): raise FloatingPointError(f'nonfinite block {b.i}')
@@ -632,7 +814,8 @@ class IQSession:
                 logits=(self.model.head_int8(hidden) if packed else F.linear(hidden,self.model.head)).float().squeeze(0)
             if check_finite and not torch.isfinite(logits).all().item(): raise FloatingPointError('nonfinite logits')
             self.pos+=len(ids)
-            if self.trace: self.trace('cache.advance',position=self.pos,bytes=self.allocated_bytes)
+            self.check_storage()
+            if self.trace: self.trace('cache.advance',position=self.pos,bytes=self.bytes(),max_bytes=self.allocated_bytes)
             return logits
         except BaseException:
             self.close(); raise

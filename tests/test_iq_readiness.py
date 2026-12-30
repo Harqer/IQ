@@ -14,9 +14,13 @@ class Session:
     def __init__(self):
         self.pos = 0
         self.closed = False
+        self.allocated_bytes = 64
 
     def bytes(self):
         return 64
+
+    def check_storage(self):
+        assert self.bytes() == self.allocated_bytes
 
     def run(self, piece, check_finite=False):
         self.pos += len(piece)

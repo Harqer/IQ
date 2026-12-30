@@ -138,3 +138,35 @@ downloads or accelerator are needed. The real donor replay still runs in
 `checkpoint_recovery` before the accelerator model is built.
 The real-document fingerprint can be checked independently with
 `IQ_RUN_LIVE_DATASET_TEST=1 python -m unittest discover -s tests -p test_iq_dataset_cursor_live.py`.
+
+
+### Paged compressed KV history
+
+The per-layer CSA summary pool, CSA indexer pool, and HCA summary pool are
+append-only banks of 256 compressed rows per page (last page may be shorter).
+Empty sessions allocate no historical pages. A page is allocated only when its
+first complete compressed group arrives; previously allocated pages do not
+move. Local attention still uses its existing fixed ring, and Mamba recurrent
+state, rotary phase, compressor overlap/tail, and all learned parameters are
+unchanged. The page limit is derived from the admitted context and each
+compressor's rate, never from the number of currently resident pages.
+
+Dynamic attention reads a chronological live-prefix view; the fixed-shape
+compiled decode graph receives an ephemeral contiguous staging bank with
+the original capacity and masks, then commits only newly emitted summaries.
+When a single page already has the graph's full geometry it is used directly.
+This preserves the global softmax, BF16 probability rounding, selection
+tie-breaker, and reduction order. It does not introduce a native paged
+attention kernel: multi-page staging still copies the active history, and the
+static graph retains its capacity-shaped scratch requirement. The admission
+estimate includes the largest one-layer staging bank separately from the
+maximum persistent cache. No per-token recompilation is needed as pages grow.
+
+Snapshots contain chronological live summaries only, with lossless dtype and
+the exact compressor tails and recurrent state. Restore validates shape,
+position, dtype, and finiteness before filling pages; old dense snapshots
+with zero unused slots remain readable when the session identity otherwise
+matches. Qualification verifies exact resident page accounting rather than
+requiring constant initial allocation. The cache grows with completed
+compressed groups; this is not an infinite context guarantee, a context-limit
+change, or a claim of accelerator throughput improvement.

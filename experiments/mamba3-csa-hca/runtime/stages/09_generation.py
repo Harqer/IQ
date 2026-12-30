@@ -30,13 +30,13 @@ if SETTINGS.mode=='inference' and TARGET!='cpu_int8':
             from iq_runtime.persistence import save_session,read_session,restore_session,progress_record,validate_progress,replay_progress,identity
         try:
             session=make_session(len(ids)+MAX_NEW_TOKENS,trace=trace_layer)
-            cache_bytes=session.bytes(); free,total=acc.info()
-            event('cache.allocated',bytes=cache_bytes,capacity=session.capacity,free_bytes=free)
+            cache_bytes=session.bytes(); max_cache_bytes=session.allocated_bytes; free,total=acc.info()
+            event('cache.allocated',bytes=cache_bytes,max_bytes=max_cache_bytes,capacity=session.capacity,free_bytes=free)
             acc.reset_peak()
             started=time.perf_counter()
             if durable is not None and SETTINGS.resume_inference:
                 recovery_started=time.perf_counter()
-                saved=durable.latest('session',SESSION_KEY,cache_bytes+16*1024**2)
+                saved=durable.latest('session',SESSION_KEY,max_cache_bytes+16*1024**2)
                 portable=durable.latest('progress',REQUEST_KEY,16*1024**2)
                 if saved and portable and saved['sequence']==portable['sequence'] and saved['metadata']['tokens_sha256']!=portable['metadata']['tokens_sha256']:
                     raise RuntimeError('Native and portable inference progress conflict; use a new session name')
@@ -52,7 +52,7 @@ if SETTINGS.mode=='inference' and TARGET!='cpu_int8':
                     durable.publish('session',SESSION_KEY,resumed_tokens,path,{'run_id':RUN_ID,'position':session.pos,'complete':resumed_tokens==len(PARITY_RECORD['verified_ids']),'tokens_sha256':identity(generated)})
                     path.unlink(missing_ok=True)
                 elif saved:
-                    snap=read_session(durable.fetch(saved,WORK/'session-recovery.pt'),SESSION_KEY,ids,PARITY_RECORD['verified_ids'],MAX_NEW_TOKENS,max_bytes=cache_bytes+16*1024**2)
+                    snap=read_session(durable.fetch(saved,WORK/'session-recovery.pt'),SESSION_KEY,ids,PARITY_RECORD['verified_ids'],MAX_NEW_TOKENS,max_bytes=max_cache_bytes+16*1024**2)
                     if saved['sequence']!=len(snap['generated']) or saved['metadata']['tokens_sha256']!=identity(snap['generated']): raise RuntimeError('Saved token identity does not match commit')
                     restore_session(session,snap)
                     generated=list(snap['generated']); records=list(snap['records']); resumed_tokens=len(generated); recovery_mode='native_cache'
@@ -95,7 +95,7 @@ if SETTINGS.mode=='inference' and TARGET!='cpu_int8':
                     if len(durable_checkpoint_ms)==1: persist_compiler('first_decode_checkpoint')
                 if chosen in stop: break
             elapsed=time.perf_counter()-started
-            assert session.bytes()==cache_bytes,'persistent cache unexpectedly grew'
+            session.check_storage(); cache_bytes=session.bytes()
             acc.sync()
             free,total=acc.info(); peak=acc.peak(); reserved_peak=acc.peak_reserved()
             session.close(); session=None

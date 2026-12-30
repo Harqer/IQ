@@ -4,6 +4,7 @@ import json
 import logging
 import tempfile
 import unittest
+from typing import Any
 import zipfile
 from pathlib import Path
 import torch
@@ -19,7 +20,7 @@ class PermanentRuntimeTests(unittest.TestCase):
         tree = ast.parse(path.read_text())
         fn = next(n for n in ast.walk(tree) if isinstance(n, ast.FunctionDef) and n.name == "check_close")
         events = []
-        namespace = {"torch": torch, "PARITY_ATOL": .05, "PARITY_RTOL": .01, "event": lambda *args, **kwargs: events.append(kwargs)}
+        namespace: dict[str, Any] = {"torch": torch, "PARITY_ATOL": .05, "PARITY_RTOL": .01, "event": lambda *args, **kwargs: events.append(kwargs)}
         exec(compile(ast.Module(body=[fn], type_ignores=[]), str(path), "exec"), namespace)
         compare = namespace["check_close"]
         with self.assertRaisesRegex(AssertionError, "shape mismatch"):
@@ -37,7 +38,7 @@ class PermanentRuntimeTests(unittest.TestCase):
                         m=mixer(2,mode)
                         x=torch.randn(1,length+2,8)*.1
                         cache=AttentionCache(m,1024,torch.device('cpu'),dtype)
-                        before=cache.bytes(); calls=[]
+                        calls=[]
                         c=m.core
                         modules=[c.compressor_kv_proj]+([c.index_kv_proj] if mode=='csa' else [])
                         with torch.inference_mode(),torch.autocast('cpu',dtype=dtype,enabled=dtype!=torch.float32):
@@ -59,7 +60,7 @@ class PermanentRuntimeTests(unittest.TestCase):
                             for t in range(length,length+2):
                                 y=cache.decode(m,x[:,t:t+1]);ref,_=m(x[:,:t+1],torch.tensor([t]),target,retrieval)
                                 torch.testing.assert_close(y,ref[:,-1:],atol=.005 if dtype==torch.bfloat16 else 2e-6,rtol=.02)
-                            self.assertEqual(cache.pos,length+2);self.assertEqual(cache.bytes(),before)
+                            self.assertEqual(cache.pos,length+2);self.assertEqual(cache.bytes(),cache.expected_bytes(cache.pos)); cache.check_storage()
     def test_fixed_ssd_tail_matches_unpadded_equations(self):
         torch.manual_seed(21)
         fn=ctx['parallel_chunk']

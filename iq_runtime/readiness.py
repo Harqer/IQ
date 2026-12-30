@@ -58,7 +58,7 @@ def generate_case(ns: dict[str, Any], case: Case, max_new_tokens: int) -> dict[s
     elapsed: list[float] = []
     stop = ns["stop_token_ids"](tokenizer)
     timer = ns["Timer"]()
-    initial = session.bytes()
+    max_bytes = session.allocated_bytes
     try:
         ns["acc"].reset_peak()
         for i in range(max_new_tokens):
@@ -73,7 +73,8 @@ def generate_case(ns: dict[str, Any], case: Case, max_new_tokens: int) -> dict[s
             (actual, chosen), ms, _ = timer.run(forward)
             expected = ns["reference_logits"](prefix)
             ns["check_close"](f"readiness_{case.name}_{i:03d}", actual, expected, top=True)
-            if session.pos != len(prefix) or session.bytes() != initial:
+            session.check_storage()
+            if session.pos != len(prefix) or session.bytes() > max_bytes:
                 raise RuntimeError("readiness cache contract violated")
             generated.append(chosen)
             elapsed.append(float(ms))
@@ -93,7 +94,7 @@ def generate_case(ns: dict[str, Any], case: Case, max_new_tokens: int) -> dict[s
                 1000 * (len(elapsed) - 1) / sum(elapsed[1:])
                 if len(elapsed) > 1 and sum(elapsed[1:]) > 0 else None
             ),
-            cache_bytes=initial,
+            cache_bytes=session.bytes(),
             peak_allocated_bytes=peak,
         )
     finally:
