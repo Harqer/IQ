@@ -68,13 +68,21 @@ class RotaryPartitionTests(unittest.TestCase):
                 _, _, _, _, dt_raw, _, _, angle_raw = projected.split(
                     [core.d_inner, core.d_inner, s*r, s*r, n, n, n, core.num_rope_angles], -1
                 )
-                dt = F.softplus(dt_raw.float() + core.dt_bias)
+                logits = dt_raw.float() + core.dt_bias
+                # Canonical pointwise activation geometry, independently
+                # evaluated in complete 64-lane blocks, without using the
+                # runtime helper. Validate the underlying real equation too.
+                flat = logits.flatten()
+                padded = torch.cat((flat, flat.new_zeros((-flat.numel()) % 64)))
+                dt = F.softplus(padded)[:flat.numel()].reshape_as(logits)
+                real_dt = torch.logaddexp(torch.zeros_like(logits,dtype=torch.float64),logits.double())
+                torch.testing.assert_close(dt.double(),real_dt,atol=0,rtol=2e-7)
                 increment = angle_raw.float().tanh().unsqueeze(2) * dt.unsqueeze(-1) * math.pi
                 projected_increments.append(increment)
                 _, state = parallel_prefill_features(model, piece, state, chunk_size=8, chunk_fn=observe)
             # Independently verify sequential FP32 accumulation of the actual
-            # increments for this partition. CPU softplus itself can round
-            # differently when the SIMD tail changes with the piece length.
+            # increments for this partition using the same canonical
+            # independent activation geometry.
             increments = torch.cat(projected_increments, 1)
             expected = np.add.accumulate(increments.numpy(), axis=1)[:, -1].copy()
             torch.testing.assert_close(state.angle, torch.from_numpy(expected), atol=0, rtol=0)
@@ -135,7 +143,7 @@ class DecodeObserverTests(unittest.TestCase):
             torch.testing.assert_close(seen[0][1], model.embedding[torch.tensor([[8]])], atol=0, rtol=0)
             for previous, current in zip(seen, seen[1:]):
                 torch.testing.assert_close(previous[2], current[1], atol=0, rtol=0)
-            for name in ("angle", "ssm", "k", "v"):
+            for name in ("angle", "ssm", "ssm_low", "k", "v"):
                 torch.testing.assert_close(getattr(a.states[1], name), getattr(b.states[1], name), atol=0, rtol=0)
         finally:
             a.close()

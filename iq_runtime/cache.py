@@ -8,6 +8,7 @@ from typing import Callable
 from torch.nn import functional as F
 from .backend import precision_scope, eager_scope, compile_inference_graph
 from iq_model.norm import rms_norm_fp32
+from iq_model.attention.compressed import compression_project, compression_pool
 
 
 def fp32_einsum(equation, *operands):
@@ -84,7 +85,7 @@ def recurrent_step(mixer, x, state):
 # The existing core is the authority for the recurrent equations. Keep a
 # stable session-owned allocation rather than replacing it with views/clones.
 def store_recurrent_state(dst, src):
-    for key in ('angle','ssm','k','v'):
+    for key in ('angle','ssm','ssm_low','k','v'):
         a,b=getattr(dst,key),getattr(src,key)
         if a.shape!=b.shape or a.dtype!=b.dtype or a.device!=b.device:
             raise RuntimeError('recurrent cache contract changed: '+key)
@@ -218,9 +219,9 @@ class CompressorCache:
         self.rate, self.dim, self.overlap = rate, dim, overlap
         width = dim * (2 if overlap else 1)
         self.pool = torch.zeros((1, capacity//rate, dim), device=device, dtype=dtype)
-        self.pending_k = torch.zeros((1, rate, width), device=device, dtype=dtype)
+        self.pending_k = torch.zeros((1, rate, width), device=device, dtype=torch.float32)
         self.pending_g = torch.zeros((1, rate, width), device=device, dtype=torch.float32)
-        self.prev_k = torch.zeros((1, rate, dim), device=device, dtype=dtype) if overlap else None
+        self.prev_k = torch.zeros((1, rate, dim), device=device, dtype=torch.float32) if overlap else None
         self.prev_g = torch.full((1, rate, dim), -torch.inf, device=device, dtype=torch.float32) if overlap else None
         self.count = self.tail = 0
 
@@ -234,7 +235,7 @@ class CompressorCache:
         if (pending_k is None)!=(pending_g is None):
             raise ValueError('incomplete pending projections')
         tail=0 if pending_k is None else pending_k.shape[1]
-        if tail>=self.rate or (pending_k is not None and (pending_k.shape!=pending_g.shape or pending_k.dtype!=self.pool.dtype)):
+        if tail>=self.rate or (pending_k is not None and (pending_k.shape!=pending_g.shape or not pending_k.is_floating_point())):
             raise ValueError('invalid pending projections')
         if self.overlap and count:
             assert self.prev_k is not None and self.prev_g is not None
@@ -251,7 +252,8 @@ class CompressorCache:
     def append(self, kv, gate, bias, norm, rope):
         # Raw projections are saved, not hidden states. Only a bounded tail survives.
         r, d = self.rate, self.dim
-        assert kv.dtype == self.pool.dtype and kv.shape == gate.shape
+        assert kv.shape == gate.shape
+        kv=kv.float()
         if kv.shape[1]==1:
             # Decode writes directly into its existing tail, not a growing tensor.
             self.pending_k[:,self.tail:self.tail+1].copy_(kv)
@@ -275,7 +277,7 @@ class CompressorCache:
                 self.prev_k.copy_(k0[:,-1]); self.prev_g.copy_(g0[:,-1])
             else:
                 kk,gg = kfull,gfull
-            summary = norm((kk*gg.softmax(2).to(kk.dtype)).sum(2))
+            summary = norm(compression_pool(kk,gg,2,self.pool.dtype))
             pos = torch.arange(self.count,self.count+n,device=kv.device)*r
             self.pool[:,self.count:self.count+n].copy_(rope(summary,pos))
             self.count += n
@@ -287,7 +289,7 @@ class CompressorCache:
     def static_append(self, kv, gate, bias, norm, rope, pos, emit):
         r, d = self.rate, self.dim
         slot=(pos % r).reshape(1)
-        self.pending_k.index_copy_(1,slot,kv)
+        self.pending_k.index_copy_(1,slot,kv.float())
         self.pending_g.index_copy_(1,slot,gate.float())
         if emit:
             k=self.pending_k; g=self.pending_g+bias.float()
@@ -298,7 +300,7 @@ class CompressorCache:
                 self.prev_k.copy_(k0); self.prev_g.copy_(g0)
             else:
                 kk,gg=k,g
-            summary=norm((kk*gg.softmax(1).to(kk.dtype)).sum(1,keepdim=True))
+            summary=norm(compression_pool(kk,gg,1,self.pool.dtype,keepdim=True))
             group=(pos//r).reshape(1)
             self.pool.index_copy_(1,group,rope(summary,group*r))
 
@@ -358,12 +360,12 @@ class AttentionCache:
             keypos=torch.cat((lp,p))
         if self.csa is not None:
             assert self.index is not None
-            self.csa.append(c.compressor_kv_proj(x),c.compressor_gate_proj(x),c.compressor_position_bias,c.compressor_kv_norm,m.rope)
-            self.index.append(c.index_kv_proj(x),c.index_gate_proj(x),c.index_position_bias,c.index_kv_norm,m.rope)
+            self.csa.append(compression_project(c.compressor_kv_proj,x),compression_project(c.compressor_gate_proj,x),c.compressor_position_bias,c.compressor_kv_norm,m.rope)
+            self.index.append(compression_project(c.index_kv_proj,x),compression_project(c.index_gate_proj,x),c.index_position_bias,c.index_kv_norm,m.rope)
             assert self.csa.count==self.index.count==(self.pos+t)//z.csa_compress_rate
         if self.hca is not None:
             kv,gate,bias,norm=m.hca_parameters()
-            self.hca.append(kv(x),gate(x),bias,norm,m.rope)
+            self.hca.append(compression_project(kv,x),compression_project(gate,x),bias,norm,m.rope)
             assert self.hca.count==(self.pos+t)//z.hca_compress_rate
         hca=self.hca.values() if self.hca is not None else local[:,:0]
         if self.csa is None:
@@ -406,11 +408,11 @@ class AttentionCache:
         self.local.index_copy_(1,p%self.window,local)
         if self.csa is not None:
             assert self.index is not None
-            self.csa.static_append(c.compressor_kv_proj(x),c.compressor_gate_proj(x),c.compressor_position_bias,c.compressor_kv_norm,m.rope,p,emit_csa)
-            self.index.static_append(c.index_kv_proj(x),c.index_gate_proj(x),c.index_position_bias,c.index_kv_norm,m.rope,p,emit_csa)
+            self.csa.static_append(compression_project(c.compressor_kv_proj,x),compression_project(c.compressor_gate_proj,x),c.compressor_position_bias,c.compressor_kv_norm,m.rope,p,emit_csa)
+            self.index.static_append(compression_project(c.index_kv_proj,x),compression_project(c.index_gate_proj,x),c.index_position_bias,c.index_kv_norm,m.rope,p,emit_csa)
         if self.hca is not None:
             kv,gate,bias,norm=m.hca_parameters()
-            self.hca.static_append(kv(x),gate(x),bias,norm,m.rope,p,emit_hca)
+            self.hca.static_append(compression_project(kv,x),compression_project(gate,x),bias,norm,m.rope,p,emit_hca)
         slots=chronological_ring_positions(p,self.window,x.device)
         keys=self.local.index_select(1,slots)
         hca=self.hca.pool if self.hca is not None else local[:,:0]
@@ -467,14 +469,14 @@ def cache_budget(model, capacity, dtype, attention_layers):
             if mode!='hca': geometry.extend(((z.csa_compress_rate,z.head_dim,True),(z.csa_compress_rate,z.index_head_dim,True)))
             if mode!='csa': geometry.append((z.hca_compress_rate,z.head_dim,False))
             for rate,dim,overlap in geometry:
-                total += capacity//rate*dim*size + rate*dim*(2 if overlap else 1)*(size+4)
-                if overlap: total += rate*dim*(size+4)
+                total += capacity//rate*dim*size + rate*dim*(2 if overlap else 1)*8
+                if overlap: total += rate*dim*8
         else:
             c = b.mixer.config
-            total += 4*c.nheads*(c.num_rope_angles+c.headdim*c.d_state) + size*c.nheads*(c.mimo_rank*c.d_state+c.headdim)
+            total += 4*c.nheads*(c.num_rope_angles+2*c.headdim*c.d_state) + size*c.nheads*(c.mimo_rank*c.d_state+c.headdim)
     return total
 
-def fixed_ssd_chunk(fn, size, q, k, v, old_k, old_v, initial, log_a, beta, gamma, mimo_x):
+def fixed_ssd_chunk(fn, size, q, k, v, old_k, old_v, initial, log_a, beta, gamma, mimo_x, initial_low=None):
     """Fixed-size compiled SSD tile; padding is neutral and never becomes logical tokens."""
     t=q.shape[1]
     if not 0<t<=size:
@@ -482,8 +484,9 @@ def fixed_ssd_chunk(fn, size, q, k, v, old_k, old_v, initial, log_a, beta, gamma
     def pad(x):
         if t==size: return x.contiguous()
         return torch.cat((x,x.new_zeros((x.shape[0],size-t,*x.shape[2:]))),dim=1).contiguous()
-    out,final=fn(pad(q),pad(k),pad(v),old_k.contiguous(),old_v.contiguous(),initial.contiguous(),pad(log_a),pad(beta),pad(gamma),mimo_x.contiguous(),logical_tokens=t)
-    return out[:,:t],final
+    args=(pad(q),pad(k),pad(v),old_k.contiguous(),old_v.contiguous(),initial.contiguous(),pad(log_a),pad(beta),pad(gamma),mimo_x.contiguous())
+    result=fn(*args,logical_tokens=t) if initial_low is None else fn(*args,initial_low.contiguous(),logical_tokens=t)
+    return (result[0][:,:t],*result[1:])
 
 
 class IQSession:
@@ -549,7 +552,7 @@ class IQSession:
     def bytes(self):
         total=0
         for state in self.states.values():
-            total+=state.bytes() if isinstance(state,AttentionCache) else sum(v.numel()*v.element_size() for v in (state.angle,state.ssm,state.k,state.v))
+            total+=state.bytes() if isinstance(state,AttentionCache) else sum(v.numel()*v.element_size() for v in (state.angle,state.ssm,state.ssm_low,state.k,state.v))
         return total
 
     def close(self): self.valid=False; self.states.clear(); self.mamba_steps.clear(); self.mamba_decode=None; self.attention_decode=None; self.parallel_prefill=None; self.mamba_prefill_tile=None; self.mamba_prefill_features=None; self.mamba_prefill_projection=None; self.mamba_prefill_mlp=None

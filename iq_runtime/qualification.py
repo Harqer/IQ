@@ -34,7 +34,7 @@ def qualify_decode_block(session,block,residual,check):
         eager=dense_mamba_decode(block,residual,a,step,session.dtype)
         production=session.mamba_decode(block,residual,b,step,session.dtype)
         check(label+'_output',production,eager)
-        for key in ('angle','ssm','k','v'):
+        for key in ('angle','ssm','ssm_low','k','v'):
             check(label+'_'+key,getattr(b,key),getattr(a,key))
     else:
         a,b=_clone_cache(state),_clone_cache(state)
@@ -63,7 +63,7 @@ def compare_ssd_paths(label, actual, args, eager_chunk, tile_size, check):
     """Isolate compiler and padding effects using the real production SSD operands."""
     padded=fixed_ssd_chunk(eager_chunk,tile_size,*args)
     unpadded=eager_chunk(*args)
-    for i,name in enumerate(('output','state')):
+    for i,name in enumerate(('output','state','state_low') if len(actual)==3 else ('output','state')):
         check(label+'_compiled_vs_padded_eager_'+name,actual[i],padded[i])
         check(label+'_padded_vs_unpadded_eager_'+name,padded[i],unpadded[i])
 
@@ -229,7 +229,23 @@ def verify_ssd_state_arithmetic(device,dtype,backend,deferred):
             torch.testing.assert_close(state[:,0],expected_state[:,0],atol=0,rtol=0,msg=label+' SSD cancellation state')
             torch.testing.assert_close(out[:,:,:,1:],expected_out[:,:,:,1:],atol=0,rtol=1e-5,msg=label+' SSD composed and leaf decay readout')
             torch.testing.assert_close(state[:,1:],expected_state[:,1:],atol=0,rtol=1e-5,msg=label+' SSD composed and leaf decay state')
-    return {'eager':True,'compiled':backend is not None,'cancellation':True,'scaled_decay':True,'leaf_decay':True}
+            # Exact binary32 adversary: half-ULP residual survives a
+            # cache boundary and is then exposed by cancellation.
+            qb=torch.ones_like(operands[0]); kb=torch.zeros_like(qb)
+            kb[:,1,0]=2.0**-9; kb[:,2,0]=-4096.
+            vb=torch.ones_like(operands[2]); zero=torch.zeros_like(operands[6])
+            gb=torch.ones_like(zero); gb[:,2]=8.
+            start=torch.full_like(operands[5],32768.)
+            low=torch.zeros_like(start); mx=operands[-1]
+            _,hi,lo=fixed_ssd_chunk(fn,4,qb[:,:2],kb[:,:2],vb[:,:2],
+                                   operands[3],operands[4],start,zero[:,:2],zero[:,:2],gb[:,:2],mx,low)
+            _,final,tail=fixed_ssd_chunk(fn,4,qb[:,2:],kb[:,2:],vb[:,2:],
+                                         kb[:,1].clone(),vb[:,1].clone(),hi,zero[:,2:],zero[:,2:],gb[:,2:],mx,lo)
+            torch.testing.assert_close(final.cpu(),torch.full_like(expected_state,2.0**-9),
+                                       atol=0,rtol=0,msg=label+' SSD persisted residual')
+            torch.testing.assert_close(tail.cpu(),torch.zeros_like(expected_state),
+                                       atol=0,rtol=0,msg=label+' SSD normalized residual')
+    return {'eager':True,'compiled':backend is not None,'cancellation':True,'scaled_decay':True,'leaf_decay':True,'boundary_carry':True}
 
 
 @torch.inference_mode()
@@ -273,7 +289,7 @@ def verify_mamba_prefill_graph(device,dtype,policy,atol,rtol):
         ids=list(range(1,length+1))
         actual=compiled.run(ids).cpu(); expected=eager.run(ids).cpu()
         torch.testing.assert_close(actual,expected,atol=atol,rtol=rtol)
-        for name in ('angle','ssm','k','v'):
+        for name in ('angle','ssm','ssm_low','k','v'):
             a=getattr(compiled.states[1],name).cpu(); b=getattr(eager.states[1],name).cpu()
             if not torch.isfinite(a).all() or not torch.isfinite(b).all():
                 raise FloatingPointError('nonfinite prefill startup state: '+name)
@@ -281,7 +297,7 @@ def verify_mamba_prefill_graph(device,dtype,policy,atol,rtol):
         if compiled.pos!=length or compiled.states[1].ssm.dtype!=torch.float32 or compiled.states[1].angle.dtype!=torch.float32:
             raise RuntimeError('compiled Mamba prefill startup state contract failed')
         torch.testing.assert_close(compiled.run([length+1]).cpu(),eager.run([length+1]).cpu(),atol=atol,rtol=rtol)
-        for name in ('angle','ssm','k','v'):
+        for name in ('angle','ssm','ssm_low','k','v'):
             a=getattr(compiled.states[1],name).cpu(); b=getattr(eager.states[1],name).cpu()
             if not torch.isfinite(a).all() or not torch.isfinite(b).all():
                 raise FloatingPointError('nonfinite decode startup state: '+name)

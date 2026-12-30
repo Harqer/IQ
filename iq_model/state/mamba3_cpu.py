@@ -73,7 +73,8 @@ import torch.nn.functional as F
 from torch import nn
 
 from ..norm import _two_sum, rms_norm_fp32
-from .ssd_decay import affine_decay_from_log, apply_decay_factors
+from .ssd_decay import (affine_decay_from_log, compose_state_affine,
+                        canonical_softplus, heavy_tail_activation, trapezoid_coefficients)
 
 MAMBA3_CPU_SOURCE_COMMIT = "e9594ce1c732d97440f0332fdc43170a2294dbfa"
 
@@ -160,13 +161,18 @@ Mamba3MIMOConfigCPU = CPUConfig
 
 @dataclass
 class CPUMamba3State:
-    """Decode state, mirroring production allocate_inference_cache
-    (modules/mamba3.py:442-482)."""
+    """Decode state with a nonlearned FP32 roundoff residual for the SSM.
+
+    The mathematical state is ssm + ssm_low; ssm is the rounded readout
+    lane. Both words must cross every chunk/session boundary. The upstream
+    parameter shapes and learned state dimension are unchanged.
+    """
 
     angle: torch.Tensor
     ssm: torch.Tensor
     k: torch.Tensor
     v: torch.Tensor
+    ssm_low: torch.Tensor
 
     @property
     def batch(self) -> int:
@@ -195,6 +201,10 @@ class CPUMamba3State:
                 device=device,
                 dtype=torch.float32,
             ),
+            ssm_low=zeros(
+                (batch, config.nheads, config.headdim, config.d_state),
+                device=device, dtype=torch.float32,
+            ),
             k=zeros(
                 (batch, config.mimo_rank, config.nheads, config.d_state),
                 device=device,
@@ -211,6 +221,7 @@ class CPUMamba3State:
         return CPUMamba3State(
             angle=self.angle.detach().clone(),
             ssm=self.ssm.detach().clone(),
+            ssm_low=self.ssm_low.detach().clone(),
             k=self.k.detach().clone(),
             v=self.v.detach().clone(),
         )
@@ -218,6 +229,7 @@ class CPUMamba3State:
     def drop_state(self) -> CPUMamba3State:
         self.angle.zero_()
         self.ssm.zero_()
+        self.ssm_low.zero_()
         self.k.zero_()
         self.v.zero_()
         return self
@@ -231,10 +243,8 @@ def trapezoid_state_sum(base: torch.Tensor, current: torch.Tensor, previous: tor
 
 
 def _heavy_tail_activation(x: torch.Tensor) -> torch.Tensor:
-    """Verbatim port of modules/mamba3.py:27-41."""
-    neg = x.clamp_max(0)
-    pos = x.clamp_min(0)
-    return pos + torch.reciprocal(1 - neg)
+    """Mathematical heavy-tail function from modules/mamba3.py:27-41."""
+    return heavy_tail_activation(x)
 
 
 def _rms_norm_ref_cpu(
@@ -486,7 +496,7 @@ class _Mamba3MIMOCore(nn.Module):
 
         a_mat = -_heavy_tail_activation(dd_a.to(torch.float32))
         a_mat = torch.clamp(a_mat, max=-_A_FLOOR)
-        dt = F.softplus(dd_dt.to(torch.float32) + self.dt_bias)
+        dt = canonical_softplus(dd_dt.to(torch.float32) + self.dt_bias)
         trap_logits = trap_raw.to(torch.float32)
 
         b4 = b.reshape(batch, rank, 1, d_state)
@@ -507,13 +517,12 @@ class _Mamba3MIMOCore(nn.Module):
             bias_k=self.B_bias.permute(1, 0, 2),
         )
 
-        nxt_v = x4
+        nxt_v = x4.to(state.v.dtype)
         nxt_k = k_rot.to(state.k.dtype)
 
         decay, _, _ = affine_decay_from_log(a_mat * dt)
         # Same FP32 coefficients as parallel MIMO prefill; avoid cancellation.
-        beta = apply_decay_factors(decay, torch.sigmoid(-trap_logits) * dt)
-        gamma = torch.sigmoid(trap_logits) * dt
+        beta, gamma = trapezoid_coefficients(a_mat * dt, dt, trap_logits)
 
         # The transferred checkpoint can store MIMO factors in BF16. Contract
         # them in FP32 with the FP32 recurrent state; restore BF16 only before
@@ -533,9 +542,10 @@ class _Mamba3MIMOCore(nn.Module):
             state.k.to(torch.float32),
         )
 
-        new_state = trapezoid_state_sum(apply_decay_factors(
-            (decay[0][:,:,None,None],decay[1][:,:,None,None],decay[2][:,:,None,None]),state.ssm),
-            xbt_state, xbt_prev)
+        update_hi, update_lo = _two_sum(xbt_state, xbt_prev)
+        new_state, new_low = compose_state_affine(
+            (decay[0][:,:,None,None],decay[1][:,:,None,None],decay[2][:,:,None,None]),
+            state.ssm, state.ssm_low, update_hi, update_lo)
         out_r = torch.einsum("bnhs,brns->brnh", new_state, q.to(torch.float32))
         out_r = out_r + (x_vals * self.D[None, :, None])
 
@@ -553,6 +563,7 @@ class _Mamba3MIMOCore(nn.Module):
         new_state_obj = CPUMamba3State(
             angle=angle_state_new,
             ssm=new_state,
+            ssm_low=new_low,
             k=nxt_k,
             v=nxt_v,
         )
@@ -626,6 +637,7 @@ class Mamba3CPU(nn.Module):
             expected = {
                 "angle": (x_b.shape[0], self.config.nheads, self.config.num_rope_angles),
                 "ssm": (x_b.shape[0], self.config.nheads, self.config.headdim, self.config.d_state),
+                "ssm_low": (x_b.shape[0], self.config.nheads, self.config.headdim, self.config.d_state),
                 "k": (x_b.shape[0], self.config.mimo_rank, self.config.nheads, self.config.d_state),
                 "v": (x_b.shape[0], self.config.nheads, self.config.headdim),
             }
@@ -635,7 +647,10 @@ class Mamba3CPU(nn.Module):
                     raise ValueError(
                         f"Mamba3CPU state.{name} must have shape {shape}, got {actual}"
                     )
-            for name in ("angle", "ssm", "k", "v"):
+            for name in ("angle", "ssm", "ssm_low"):
+                if getattr(state, name).dtype != torch.float32:
+                    raise ValueError(f"Mamba3CPU state.{name} must be FP32")
+            for name in ("angle", "ssm", "ssm_low", "k", "v"):
                 if getattr(state, name).device != x_b.device:
                     raise Mamba3CPURuntimeError(
                         f"Mamba3CPU state.{name} device {getattr(state, name).device} "

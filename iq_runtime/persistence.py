@@ -94,7 +94,7 @@ def slots(session):
                     v=getattr(comp,field)
                     if v is not None: yield f'{layer}.{name}.{field}',v
         else:
-            for field in ('angle','ssm','k','v'): yield f'{layer}.{field}',getattr(state,field)
+            for field in ('angle','ssm','ssm_low','k','v'): yield f'{layer}.{field}',getattr(state,field)
 
 def save_session(session,ids,generated,records,key,path):
     import torch
@@ -168,8 +168,8 @@ def restore_tree(path,root,max_bytes):
         with tempfile.TemporaryDirectory(dir=root.parent) as tmp:
             stage=Path(tmp)/'complete'; stage.mkdir()
             for i in z.infolist():
-                p=stage/i.filename; p.parent.mkdir(parents=True,exist_ok=True)
-                with z.open(i) as src,p.open('wb') as out: shutil.copyfileobj(src,out)
+                destination=stage/i.filename; destination.parent.mkdir(parents=True,exist_ok=True)
+                with z.open(i) as src,destination.open('wb') as out: shutil.copyfileobj(src,out)
             stage.replace(root) # atomic same-filesystem publication; existing root must be empty
     return len(names)
 
@@ -219,7 +219,7 @@ def evidence_archive(work,path,*,include_profiles=False,max_bytes=512*1024**2):
     work,path=Path(work),Path(path)
     if type(max_bytes) is not int or max_bytes<=0:
         raise ValueError('invalid evidence budget')
-    allowed=('trace.jsonl','layer-trace.jsonl','qualification.json','parity.json','result.json','benchmark.json','environment-lock.txt','pip-check.txt','setup.log','fault.log','runtime-source-hashes.json','model-artifacts.json','tpu-install-report.json','inference-install-report.json')
+    allowed: tuple[str, ...]=('trace.jsonl','layer-trace.jsonl','qualification.json','parity.json','result.json','benchmark.json','environment-lock.txt','pip-check.txt','setup.log','fault.log','runtime-source-hashes.json','model-artifacts.json','tpu-install-report.json','inference-install-report.json')
     state=json.loads((work/'qualification.json').read_text())['state'] if (work/'qualification.json').exists() else None
     success=('workload_passed_review_required','qualification_incomplete_or_threshold_failed','cpu_fallback_unqualified')
     allowed=tuple(n for n in allowed if (n not in ('result.json','benchmark.json') or state in success) and (n!='parity.json' or state in ('numerical_gate_passed',*success)))
@@ -228,7 +228,7 @@ def evidence_archive(work,path,*,include_profiles=False,max_bytes=512*1024**2):
     essential=inventory(work/n for n in allowed)
     selected=list(essential)
     total=sum(st.st_size for _,st in selected)
-    groups={}
+    groups: dict[str, dict[str, int | str]]={}
     def index():
         return canonical({'schema':1,'essential_files':len(essential),'groups':groups})
     # Plan all groups before opening a new archive; leave room for its index.
@@ -245,8 +245,8 @@ def evidence_archive(work,path,*,include_profiles=False,max_bytes=512*1024**2):
             if len(entries)!=info['files'] or sum(st.st_size for _,st in entries)!=info['bytes']:
                 raise RuntimeError('profile diagnostics changed during archive planning')
             info['status']='included'
-            if total+info['bytes']+len(index())<=max_bytes:
-                selected.extend(entries); total+=info['bytes']
+            if total+int(info['bytes'])+len(index())<=max_bytes:
+                selected.extend(entries); total+=int(info['bytes'])
             else:
                 info['status']='omitted_budget'
     metadata=index()

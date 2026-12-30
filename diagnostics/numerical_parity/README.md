@@ -256,3 +256,123 @@ floating-point association across chunk partitions can still round
 differently; no tolerance is relaxed. The actual trained checkpoint and
 accelerator-specific compiler and performance behavior remain unqualified.
 No TPU/GPU was used, and no accelerator-run recommendation is made.
+
+## Partition-persistent SSD and compressor fidelity audit (2026-12-29)
+
+Scope: schema-11 dense IQ experiment at baseline
+`f0b5dfbb0c7539ce73830f0d0f03d14aad19026b`, not unrelated historical
+experiments or the separate 4096-wide IQ v2 implementation.
+The design remains 24 layers: 18 rank-4 Mamba-3 MIMO mixers and three
+CSA (layers 4,12,20) plus three HCA (8,16,24), with 4/128 compression,
+local attention, shared compressed KV, index selection and attention sink.
+No learned parameter shape, checkpoint schema, layer assignment, or
+context policy is changed.
+
+### Independent mathematical specification
+
+Primary sources: [Mamba-3, ICLR 2026](https://proceedings.iclr.cc/paper_files/paper/2026/hash/8abd2043b71a074278d5f687947bff9c-Abstract-Conference.html),
+the [pinned upstream Mamba module](https://github.com/state-spaces/mamba/blob/e9594ce1c732d97440f0332fdc43170a2294dbfa/mamba_ssm/modules/mamba3.py),
+its [rank-MIMO recurrence](https://github.com/state-spaces/mamba/blob/e9594ce1c732d97440f0332fdc43170a2294dbfa/mamba_ssm/ops/cute/mamba3/mamba3_step_fn.py),
+[pinned rotary step](https://github.com/state-spaces/mamba/blob/e9594ce1c732d97440f0332fdc43170a2294dbfa/mamba_ssm/ops/triton/mamba3/mamba3_mimo_rotary_step.py),
+[DeepSeek-V4 technical report](https://arxiv.org/abs/2606.19348) and
+[official compressor implementation](https://huggingface.co/deepseek-ai/DeepSeek-V4-Pro/blob/main/inference/model.py).
+
+For each head, the exponential-trapezoidal coefficients are
+`alpha=exp(A*dt)`, `lambda=sigmoid(trap)`,
+`beta=alpha*dt*(1-lambda)`, `gamma=dt*lambda`.
+With rank-specific projected values X and rotated keys K, the MIMO state
+update is
+`S_t = alpha_t*S_(t-1) + gamma_t*sum_r(X_t[r] outer K_t[r]) +
+beta_t*sum_r(X_(t-1)[r] outer K_(t-1)[r])`.
+The state-first readout contracts each rank query against the rounded SSM
+before the existing skip, SiLU gate and output-rank contraction.
+Affine maps compose as `(a2,u2) o (a1,u1) = (a2*a1,a2*u1+u2)`.
+This justifies the parallel prefix tree, including a logical tail.
+Neither the trapezoidal discretization nor rank geometry is replaced.
+
+### Corrections
+
+1. **Persistent compensation**: before, the scan retained a low word only
+   inside a tile. For half-decay, updates 65536, 2^-9, -16384 produce a
+   last state 2^-10 per coordinate when the rounded leaf alpha is 1/2.
+   A split after the second token erased it; the 128-coordinate readout
+   was 0 instead of 0.125. Store the low word as FP32 alongside the
+   rounded SSM, carry through eager, fixed compiled tiles, recurrent
+   decode, ownership transfer, clone, reset, and serialization. Compensate
+   ordinary state multiplication and grouped decay factors as well.
+   Both state words must cross every continuation boundary; one-shot
+   rounded snapshots are explicitly not sufficient for recurrence.
+2. **Stable trapezoid coefficients**: compute both log-probabilities via
+   softplus of the opposite sign, scale by dt before a probability can
+   prematurely underflow, and retain the small derivative of the large
+   probability at +/-20. At logit -90 and dt 100, the current coefficient
+   is normal FP32 rather than zero. The real formula is unchanged.
+3. **Heavy-tail derivative**: the pinned implementation's two clamps
+   have derivative 2 at their shared zero, despite the specified C1 map
+   having derivative 1. Use explicit branches with the correct derivative.
+4. **Mixed storage**: previous K and V use their actual cache storage
+   dtype for every token, including when the current projection is wider.
+   The previous-V path previously used an unrounded value inside a tile.
+5. **Compressor precision**: the official V4 compressor projects keys and
+   channel gates in FP32, adds channel position bias, pools in FP32,
+   then converts to the activation dtype before RMSNorm and rotary.
+   Use this same path in training, full-prefix reference, eager and
+   compiled cache updates; keep bounded pending/overlap projections
+   FP32. Keep the existing attention probability/FP32-accumulator
+   contract and shared KV/causal selection. Rotate the trailing
+   interleaved attention pairs in FP32 before one output conversion;
+   retain Mamba's distinct half-split data-dependent rotary recurrence.
+6. **Rotary partition**: independently reproduced the preceding revision's
+   510-token exact-Q failure. BF16 projections and tanh were bitwise
+   identical; four dt softplus lanes differed by up to 1.49e-8 solely
+   because of the CPU SIMD tail. Canonical full 64-lane elementwise
+   activation geometry removes that artifact, including in decode.
+   The real softplus equation and independent sequential angle oracle
+   are also checked. Existing exact Q/K gates were not weakened.
+
+### Numerical contract and limits
+
+The additional persistent SSM roundoff buffer costs
+64*64*128*4 = 2 MiB per Mamba layer per sequence, or 36 MiB for all
+18 Mamba layers at batch 1. The cache budget, including FP32 compressor
+tails, is updated; the workspace estimate is deliberately conservative.
+The checkpoint weights/schema remain unchanged. Older inference
+snapshots lacking the extra state tensor cannot be restored (strict slot
+identity and source-bound session keys). No continuation silently
+initializes the missing residual.
+
+FP32 normal leaf exponential rounding is intentionally retained; the
+compensated state is not arbitrary-precision arithmetic. Rank GEMM
+rounding, underflow/overflow outside the representable intermediate
+range, and native transcendental approximations still impose bounds.
+The pinned MIMO rotary kernel accumulates unwrapped FP32 phase; this
+audit preserves that contract, not an untrained YaRN/phase redesign.
+Long-context phase error, model retrieval quality beyond training,
+backend-specific lowering and real-checkpoint logits are not established
+by CPU synthetic oracles. No TPU or GPU execution or certification
+was performed. In particular, these results do not prove the original
+512-token checkpoint decode failure is eliminated on its real backend.
+
+Regression coverage includes independent binary64 recurrence and
+gradients over the real SSD geometry (R=4, N=64, P=64, S=128; B/T =
+1/8, 1/16, 1/32, 4/8), exact full-geometry split and padded CPU
+AOT-eager cancellation, mixed cache precision, non-dyadic composite
+decay, saturated-logit coefficients and derivatives, persisted low-word
+recovery and rejection of incomplete old state, FP32 compressor oracle
+under BF16 autocast, multiwrap causal attention, and the 510-token
+rotary boundary. The mandatory source arithmetic probe also now
+requires the compensated boundary to survive a split.
+
+Local CPU validation: 53 durable-runtime tests, 46 source/checkpoint/
+context/readiness tests, 10 compressed-attention tests, 4 rotary/decode
+partition tests, 9 new mathematical-contract tests, and 10 standalone
+CPU Mamba tests passed (132 distinct tests; the overlapping two
+trapezoid tests are counted once). The extended startup arithmetic
+probe was rerun independently. The new full-geometry split gradient
+test passes the existing forward and gradient tolerances. Ruff undefined
+names and F/E9 checks, Pyflakes, Mypy of standalone touched files and
+numerical diagnostic modules, and compilation of all 283 tracked/new
+Python sources passed. Stage files use an injected shared namespace
+and are syntax-compiled rather than incorrectly type-checked as
+standalone modules. No paid hardware, checkpoint update, or inference
+was used.

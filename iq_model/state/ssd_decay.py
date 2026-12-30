@@ -9,8 +9,12 @@ the native FP32 exponential and multiplication order.
 from __future__ import annotations
 
 import torch
+from torch.nn import functional as F
+
+from ..norm import _two_product, _two_sum
 
 DecayFactors = tuple[torch.Tensor, torch.Tensor, torch.Tensor]
+CompensatedDecayFactors = tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]
 
 
 def affine_decay_normalize(mantissa: torch.Tensor, shift: torch.Tensor, *,
@@ -87,3 +91,55 @@ def affine_decay_from_log(log_a: torch.Tensor) -> tuple[DecayFactors, torch.Tens
     f,g,h=affine_decay_factors(m,shift)
     one=torch.ones_like(raw)
     return (torch.where(extreme,f,raw),torch.where(extreme,g,one),torch.where(extreme,h,one)),m,shift
+
+
+def heavy_tail_activation(x: torch.Tensor) -> torch.Tensor:
+    """Positive C1 map with derivative one at the join, including x=0."""
+    return torch.where(x >= 0, 1 + x, (1 - x.clamp_max(0)).reciprocal())
+
+
+def canonical_softplus(x: torch.Tensor) -> torch.Tensor:
+    """Evaluate independent FP32 logits without shape-dependent SIMD tails.
+
+    Pad to a full 64-lane block; discarded lanes cannot influence a
+    pointwise activation. Production N=64 already has this geometry.
+    """
+    flat=x.float().reshape(-1)
+    pad=(-flat.numel())%64
+    if pad:
+        flat=F.pad(flat,(0,pad))
+    return F.softplus(flat)[:x.numel()].reshape(x.shape)
+
+
+def trapezoid_coefficients(log_a: torch.Tensor, dt: torch.Tensor,
+                           logits: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    """Mamba-3 Eq. 5: beta=alpha*dt*(1-lambda), gamma=dt*lambda.
+
+    Log probabilities avoid both sigmoid saturation in backward and
+    prematurely underflowing a probability before it scales dt.
+    """
+    beta = apply_decay_factors(affine_decay_from_log(-canonical_softplus(logits))[0], dt)
+    beta = apply_decay_factors(affine_decay_from_log(log_a)[0], beta)
+    gamma = apply_decay_factors(affine_decay_from_log(-canonical_softplus(-logits))[0], dt)
+    return beta, gamma
+
+
+def compose_state_affine(factors: DecayFactors | CompensatedDecayFactors, left_hi: torch.Tensor,
+                         left_lo: torch.Tensor, right_hi: torch.Tensor,
+                         right_lo: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    """Compose affine updates with persistent compensated state.
+
+    Retain the primary product's rounding error as well as the two
+    update residuals. Remaining factors are exact powers of two.
+    """
+    first, second, third = factors[:3]
+    sh, error = _two_product(left_hi, first)
+    sl = error + left_lo * first
+    if len(factors) == 4:
+        # The fourth lane is the relative residual of the group multiplier.
+        # Apply it before the exact power-of-two tail so small multipliers
+        # are never materialized as a single underflowed value.
+        sl = sl + sh * factors[3]
+    sh, sl = _two_sum((sh * second) * third, (sl * second) * third)
+    h, e = _two_sum(sh, right_hi)
+    return _two_sum(h, (e + sl) + right_lo)

@@ -37,12 +37,12 @@ jobs:
         run: |
           python -m compileall -q iq_runtime iq_model experiments/mamba3-csa-hca/runtime diagnostics/numerical_parity tests/test_iq_source_numerics.py
           python -m ruff check --select F821,F822,F823 iq_runtime iq_model
-          python -m ruff check --select F,E9 iq_model/state/ssd_decay.py iq_model/state/mamba3_cpu.py iq_runtime/model.py iq_runtime/qualification.py tests/test_iq_source_numerics.py diagnostics/numerical_parity
-          python -m pyflakes iq_model/state/ssd_decay.py iq_model/state/mamba3_cpu.py iq_runtime/model.py iq_runtime/qualification.py tests/test_iq_source_numerics.py diagnostics/numerical_parity
-          python -m mypy --check-untyped-defs --follow-imports=silent --ignore-missing-imports iq_model/state/ssd_decay.py iq_model/state/mamba3_cpu.py iq_runtime/model.py iq_runtime/qualification.py tests/test_iq_source_numerics.py diagnostics/numerical_parity
+          python -m ruff check --select F,E9 iq_model/state/ssd_decay.py iq_model/state/mamba3_cpu.py iq_runtime/model.py iq_runtime/qualification.py tests/test_iq_source_numerics.py tests/test_iq_mathematical_contract.py tests/test_iq_decode_partition.py iq_model/attention/compressed.py iq_runtime/cache.py iq_runtime/persistence.py diagnostics/numerical_parity
+          python -m pyflakes iq_model/state/ssd_decay.py iq_model/state/mamba3_cpu.py iq_runtime/model.py iq_runtime/qualification.py tests/test_iq_source_numerics.py tests/test_iq_mathematical_contract.py tests/test_iq_decode_partition.py iq_model/attention/compressed.py iq_runtime/cache.py iq_runtime/persistence.py diagnostics/numerical_parity
+          python -m mypy --check-untyped-defs --follow-imports=silent --ignore-missing-imports iq_model/state/ssd_decay.py iq_model/state/mamba3_cpu.py iq_runtime/model.py iq_runtime/qualification.py tests/test_iq_source_numerics.py tests/test_iq_mathematical_contract.py tests/test_iq_decode_partition.py iq_model/attention/compressed.py iq_runtime/cache.py iq_runtime/persistence.py diagnostics/numerical_parity
       - name: Checkpoint and numerical CPU regressions
         run: |
-          python -m unittest tests.test_iq_source_numerics
+          python -m unittest tests.test_iq_source_numerics tests.test_iq_mathematical_contract tests.test_iq_decode_partition
           python -m unittest discover -s tests -p 'test_iq_durable*.py'
           python -m unittest discover -s tests -p 'test_iq_alternating*.py'
           python -m unittest discover -s tests -p 'test_iq_inference_checkpoint.py'

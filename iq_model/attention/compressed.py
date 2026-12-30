@@ -16,6 +16,28 @@ from ..position import (
 from .masking import prepare_causal_attention
 
 
+def compression_project(projection: nn.Linear, x: torch.Tensor) -> torch.Tensor:
+    """CSA/HCA compressor projections are FP32 even under BF16 autocast."""
+    with torch.autocast(device_type=x.device.type, enabled=False):
+        if projection.weight.dtype == torch.float32:
+            return projection(x.float())
+        bias = projection.bias
+        return F.linear(x.float(), projection.weight.float(),
+                        None if bias is None else bias.float())
+
+
+def compression_pool(k: torch.Tensor, gate: torch.Tensor, dim: int,
+                     dtype: torch.dtype, *, keepdim: bool = False) -> torch.Tensor:
+    """Channel-wise gated pool; round once before the learned RMSNorm."""
+    return (k.float() * gate.float().softmax(dim)).sum(dim, keepdim=keepdim).to(dtype)
+
+
+def compressor_output_dtype(x: torch.Tensor) -> torch.dtype:
+    if torch.is_autocast_enabled(x.device.type):
+        return torch.get_autocast_dtype(x.device.type)
+    return x.dtype
+
+
 class CompressedContextError(RuntimeError):
     pass
 
@@ -357,10 +379,10 @@ class _V4CompressedContextAttention(nn.Module):
             raise ValueError("RoPE input must have shape [tokens, heads, head_dim]")
         cos, sin = self.rotary.cos_sin(
             positions.unsqueeze(0),
-            dtype=x.dtype,
+            dtype=torch.float32,
             device=x.device,
         )
-        tensor = x.transpose(0, 1).unsqueeze(0)
+        tensor = x.float().transpose(0, 1).unsqueeze(0)
         if inverse:
             rotated = apply_inverse_partial_rotary_at_end(
                 tensor,
@@ -375,7 +397,7 @@ class _V4CompressedContextAttention(nn.Module):
                 sin,
                 self.config.partial_rotary_dim,
             )
-        return rotated.squeeze(0).transpose(0, 1)
+        return rotated.squeeze(0).transpose(0, 1).to(x.dtype)
 
     def _compress_hca(
         self,
@@ -388,20 +410,19 @@ class _V4CompressedContextAttention(nn.Module):
             return hidden.new_zeros((0, self.config.head_dim))
         hidden = hidden[:usable]
         windows = usable // rate
-        kv = self.compressor_kv_proj(hidden).view(
+        kv = compression_project(self.compressor_kv_proj, hidden).view(
             windows,
             rate,
             self.config.head_dim,
         )
-        gate = self.compressor_gate_proj(hidden).view(
+        gate = compression_project(self.compressor_gate_proj, hidden).view(
             windows,
             rate,
             self.config.head_dim,
         )
-        gate = gate + self.compressor_position_bias
-        weights = gate.softmax(dim=1, dtype=torch.float32).to(kv.dtype)
+        gate = gate + self.compressor_position_bias.float()
         compressed = self._normalize_main_candidate(
-            (kv * weights).sum(dim=1),
+            compression_pool(kv, gate, 1, compressor_output_dtype(hidden)),
             self.compressor_kv_norm,
         )
         representative = positions[:usable:rate]
@@ -427,9 +448,9 @@ class _V4CompressedContextAttention(nn.Module):
             return hidden.new_zeros((0, head_dim))
         hidden = hidden[:usable]
         windows = usable // rate
-        kv = kv_proj(hidden).view(windows, rate, 2 * head_dim)
-        gate = gate_proj(hidden).view(windows, rate, 2 * head_dim)
-        gate = gate + position_bias
+        kv = compression_project(kv_proj, hidden).view(windows, rate, 2 * head_dim)
+        gate = compression_project(gate_proj, hidden).view(windows, rate, 2 * head_dim)
+        gate = gate + position_bias.float()
 
         combined_kv = kv.new_zeros((windows, 2 * rate, head_dim))
         combined_gate = gate.new_full(
@@ -442,8 +463,7 @@ class _V4CompressedContextAttention(nn.Module):
             combined_kv[1:, :rate] = kv[:-1, :, :head_dim]
             combined_gate[1:, :rate] = gate[:-1, :, :head_dim]
 
-        weights = combined_gate.softmax(dim=1, dtype=torch.float32).to(kv.dtype)
-        compressed = (combined_kv * weights).sum(dim=1)
+        compressed = compression_pool(combined_kv, combined_gate, 1, compressor_output_dtype(hidden))
         if (
             head_dim == self.config.head_dim
             and self.config.normalize_candidate_nonrotary_only

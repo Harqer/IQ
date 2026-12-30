@@ -9,13 +9,14 @@ from transformers import AutoTokenizer
 from huggingface_hub import hf_hub_download
 from .config import LAYERS, ATTENTION_MODES, CSA_LAYERS, ARCHITECTURE, SCHEMA
 from .cache import fp32_einsum, chronological_topk, fused_attention_values
-from iq_model.norm import _two_sum, rms_norm_fp32
-from iq_model.state.mamba3_cpu import trapezoid_state_sum
+from iq_model.norm import _two_product, _two_sum, rms_norm_fp32
 from iq_model.state.ssd_decay import (
     affine_decay_normalize,
-    affine_decay_factors, affine_decay_from_log, apply_decay_factors,
+    affine_decay_factors, affine_decay_from_log, compose_state_affine,
+    canonical_softplus, heavy_tail_activation, trapezoid_coefficients,
 )
-from iq_model.attention.compressed import CompressedSparseContextAttention, HeavilyCompressedContextAttention
+from iq_model.attention.compressed import (CompressedSparseContextAttention, HeavilyCompressedContextAttention,
+                                           compression_project, compression_pool, compressor_output_dtype)
 
 def path_sha(p):
     with open(p,'rb') as f: return hashlib.file_digest(f,'sha256').hexdigest()
@@ -69,21 +70,20 @@ def affine_tree_factors(log_a):
     are not involved in constructing these factors.
     """
     leaf,m,shift=affine_decay_from_log(log_a)
-    levels=[leaf]
+    levels=[(*leaf,torch.zeros_like(m))]
+    low=torch.zeros_like(m)
     while m.shape[2]>1:
         pairs=m.shape[2]//2
         odd=slice(1,2*pairs,2); even=slice(0,2*pairs,2)
-        m,shift=affine_decay_normalize(m[:,:,odd]*m[:,:,even],shift[:,:,odd]+shift[:,:,even])
-        levels.append(affine_decay_factors(m,shift))
+        a,b=m[:,:,odd],m[:,:,even]
+        h,e=_two_product(a,b)
+        h,l=_two_sum(h,(e+a*low[:,:,even])+b*low[:,:,odd])
+        unscaled=shift[:,:,odd]+shift[:,:,even]
+        m,shift=affine_decay_normalize(h,unscaled)
+        low=l*torch.where(shift>unscaled,torch.full_like(l,2.0**48),torch.ones_like(l))
+        relative=low/torch.where(m!=0,m,torch.ones_like(m))
+        levels.append((*affine_decay_factors(m,shift),relative))
     return levels
-
-
-def compose_state_affine(factors, left_hi, left_lo, right_hi, right_lo):
-    """Same compensated pair composition as the vectorized SSD tree."""
-    sh=apply_decay_factors(factors,left_hi)
-    sl=apply_decay_factors(factors,left_lo)
-    h,e=_two_sum(sh,right_hi)
-    return _two_sum(h,(e+sl)+right_lo)
 
 
 def affine_lane_prefix(levels, level, highs, lows):
@@ -138,7 +138,7 @@ def affine_bank_prefix(levels,level,h,l):
     return rh,rl
 
 
-def affine_state_prefix(log_a,cur,prev,initial):
+def affine_state_prefix(log_a,cur,prev,initial,initial_low,logical_tokens):
     """State-first parallel affine prefix with one final rounded state bank.
 
     Rank GEMMs are outside the scan. On the production eight-token tile,
@@ -146,24 +146,24 @@ def affine_state_prefix(log_a,cur,prev,initial):
     Retain the same high/low compensated arithmetic and logical prefixes.
     """
     levels=affine_tree_factors(log_a)
-    first=trapezoid_state_sum(apply_decay_factors(tuple(f[:,:,0] for f in levels[0]),initial),
-                              cur[:,:,0],prev[:,:,0])
+    update_hi,update_lo=_two_sum(cur[:,:,0],prev[:,:,0])
+    first,first_low=compose_state_affine(tuple(f[:,:,0] for f in levels[0]),initial,initial_low,update_hi,update_lo)
     t=cur.shape[2]
     if t<=8:
         currents=cur.unbind(2);previous=prev.unbind(2)
-        hi=[first];lo=[torch.zeros_like(first)]
+        hi=[first];lo=[first_low]
         for i in range(1,t):
             h,l=_two_sum(currents[i],previous[i]);hi.append(h);lo.append(l)
         hi,lo=affine_lane_prefix(levels,0,hi,lo)
-        return torch.stack([h+l for h,l in zip(hi,lo)],2)
+        return torch.stack(hi,2),lo[logical_tokens-1]
     h,l=_two_sum(cur[:,:,1:],prev[:,:,1:])
     h=torch.cat((first[:,:,None],h),2)
-    l=torch.cat((torch.zeros_like(first[:,:,None]),l),2)
+    l=torch.cat((first_low[:,:,None],l),2)
     h,l=affine_bank_prefix(levels,0,h,l)
-    return h+l
+    return h,l[:,:,logical_tokens-1]
 
 
-def parallel_chunk(q, k, v, old_k, old_v, initial, log_a, beta, gamma, mimo_x, *, logical_tokens=None):
+def parallel_chunk(q, k, v, old_k, old_v, initial, log_a, beta, gamma, mimo_x, initial_low=None, *, logical_tokens=None):
     """State-first, parallel affine SSD scan for the Mamba-3 MIMO recurrence.
 
     q/k: B,T,R,N,S; v: B,T,N,P; initial: B,N,P,S. The current and
@@ -174,44 +174,55 @@ def parallel_chunk(q, k, v, old_k, old_v, initial, log_a, beta, gamma, mimo_x, *
     distributing Q across large cancelling terms can erase a small
     representable state/readout. All lanes stay FP32; head tiles bound
     the state-bank workspace. No token-serial decode or architecture change.
+    Passing initial_low returns the owning two-word state for continuation;
+    omitting it requests a one-shot, rounded state snapshot only.
     """
-    t,n=q.shape[1],q.shape[3]
-    end=t if logical_tokens is None else logical_tokens
-    if not 0<end<=t:
-        raise ValueError('invalid logical SSD tile length')
-    outputs=[]; states=[]
-    # A state-first scan needs a temporary time-by-state bank. Bound each
-    # contraction to sixteen heads rather than materializing the whole layer.
-    for start in range(0,n,16):
-        head_slice=slice(start,min(n,start+16))
-        qn=q[:,:,:,head_slice].float().permute(0,3,1,2,4)
-        kc=k[:,:,:,head_slice]
-        if k.dtype==old_k.dtype:
-            bank=torch.cat((old_k[:,:,head_slice][:,None],kc),1).float().permute(0,3,1,2,4)
-            kn,pk=bank[:,:,1:],bank[:,:,:-1]
-        else:
-            kn=kc.float().permute(0,3,1,2,4)
-            pk=torch.cat((old_k[:,:,head_slice][:,None],kc[:,:-1].to(old_k.dtype)),1).float().permute(0,3,1,2,4)
-        w=mimo_x[head_slice].float()[None,:,None]
-        vv=v[:,:,head_slice].float().permute(0,2,1,3).unsqueeze(3)*w
-        pv=torch.cat((old_v[:,head_slice].float()[:,:,None,None,:]*w,vv[:,:,:-1]),2)
-        a=log_a[:,:,head_slice].float().transpose(1,2)[...,None,None]
-        cur=torch.matmul((vv*gamma[:,:,head_slice].float().transpose(1,2)[...,None,None]).transpose(-1,-2),kn)
-        prev=torch.matmul((pv*beta[:,:,head_slice].float().transpose(1,2)[...,None,None]).transpose(-1,-2),pk)
-        u=affine_state_prefix(a,cur,prev,initial[:,head_slice].float())
-        out=torch.matmul(qn,u.transpose(-1,-2))
-        outputs.append(out)
-        # Select the last *logical* state, not a differently associated
-        # padded prefix. This also gives an owning cache allocation.
-        states.append(u[:,:,end-1].clone(memory_format=torch.contiguous_format))
-    y=torch.cat(outputs,1) if len(outputs)>1 else outputs[0]
-    final=torch.cat(states,1) if len(states)>1 else states[0]
-    return y.permute(0,2,3,1,4),final
+    with torch.autocast(device_type=q.device.type,enabled=False):
+        t,n=q.shape[1],q.shape[3]
+        end=t if logical_tokens is None else logical_tokens
+        if not 0<end<=t:
+            raise ValueError('invalid logical SSD tile length')
+        outputs=[]; states=[]; lows=[]
+        carrying=initial_low is not None
+        if initial_low is None: initial_low=torch.zeros_like(initial)
+        # A state-first scan needs a temporary time-by-state bank. Bound each
+        # contraction to sixteen heads rather than materializing the whole layer.
+        for start in range(0,n,16):
+            head_slice=slice(start,min(n,start+16))
+            qn=q[:,:,:,head_slice].float().permute(0,3,1,2,4)
+            kc=k[:,:,:,head_slice]
+            if k.dtype==old_k.dtype:
+                bank=torch.cat((old_k[:,:,head_slice][:,None],kc),1).float().permute(0,3,1,2,4)
+                kn,pk=bank[:,:,1:],bank[:,:,:-1]
+            else:
+                kn=kc.float().permute(0,3,1,2,4)
+                pk=torch.cat((old_k[:,:,head_slice][:,None],kc[:,:-1].to(old_k.dtype)),1).float().permute(0,3,1,2,4)
+            w=mimo_x[head_slice].float()[None,:,None]
+            vv=v[:,:,head_slice].float().permute(0,2,1,3).unsqueeze(3)*w
+            previous_v=vv[:,:,:-1] if v.dtype==old_v.dtype else v[:,:-1,head_slice].to(old_v.dtype).float().permute(0,2,1,3).unsqueeze(3)*w
+            pv=torch.cat((old_v[:,head_slice].float()[:,:,None,None,:]*w,previous_v),2)
+            a=log_a[:,:,head_slice].float().transpose(1,2)[...,None,None]
+            cur=torch.matmul((vv*gamma[:,:,head_slice].float().transpose(1,2)[...,None,None]).transpose(-1,-2),kn)
+            prev=torch.matmul((pv*beta[:,:,head_slice].float().transpose(1,2)[...,None,None]).transpose(-1,-2),pk)
+            u,low=affine_state_prefix(a,cur,prev,initial[:,head_slice].float(),initial_low[:,head_slice].float(),end)
+            lows.append(low.clone(memory_format=torch.contiguous_format))
+            out=torch.matmul(qn,u.transpose(-1,-2))
+            outputs.append(out)
+            # Select the last *logical* state, not a differently associated
+            # padded prefix. This also gives an owning cache allocation.
+            states.append(u[:,:,end-1].clone(memory_format=torch.contiguous_format))
+        y=torch.cat(outputs,1) if len(outputs)>1 else outputs[0]
+        final=torch.cat(states,1) if len(states)>1 else states[0]
+        out=y.permute(0,2,3,1,4)
+        if carrying:
+            return out,final,torch.cat(lows,1) if len(lows)>1 else lows[0]
+        return out,final
 
 
 def mimo_rank_contract(gated, weight):
     """MIMO rank contraction on FP32 operands; round only after the rank sum."""
-    return torch.einsum('btrnp,rnp->btnp',gated,weight)
+    with torch.autocast(device_type=gated.device.type,enabled=False):
+        return torch.einsum('btrnp,rnp->btnp',gated.float(),weight.float())
 
 def rotary_phase_prefix(initial: torch.Tensor, increments: torch.Tensor) -> torch.Tensor:
     """Apply the decode FP32 phase recurrence at every token of a prefill tile.
@@ -243,15 +254,14 @@ def parallel_prefill_features(mixer, x, state=None, chunk_size=32, *, chunk_fn=N
         state=CPUMamba3State.create(batch=b,config=cfg,device=x.device,kv_dtype=x.dtype)
     n,p,s,r=cfg.nheads,cfg.headdim,cfg.d_state,cfg.mimo_rank
     z,v,bk,cq,rawdt,rawa,rawtrap,rawangle=c.in_proj(x).split([c.d_inner,c.d_inner,s*r,s*r,n,n,n,c.num_rope_angles],-1)
-    a=-(rawa.float().clamp_min(0)+(1-rawa.float().clamp_max(0)).reciprocal())
+    a=-heavy_tail_activation(rawa.float())
     a=a.clamp_max(-1e-4)
-    dt=F.softplus(rawdt.float()+c.dt_bias)
+    dt=canonical_softplus(rawdt.float()+c.dt_bias)
     # Match native MIMO prefill: FP32 sigmoid on both signs, before scaling.
     # Computing the complement after rounding can erase the previous-token term.
     trap_logits=rawtrap.float()
     log_a=a*dt
-    decay,_,_=affine_decay_from_log(log_a)
-    beta=apply_decay_factors(decay,(-trap_logits).sigmoid()*dt); gamma=trap_logits.sigmoid()*dt
+    beta,gamma=trapezoid_coefficients(log_a,dt,trap_logits)
     # Use the same rounding order as the recurrent rotary update. Keeping the
     # angle scan independent of the SSD tile partition prevents BF16 Q/K drift.
     increments=rawangle.float().tanh().unsqueeze(2)*dt.unsqueeze(-1)*math.pi
@@ -270,7 +280,7 @@ def parallel_prefill_features(mixer, x, state=None, chunk_size=32, *, chunk_fn=N
         u,w=y.chunk(2,-1)
         return torch.cat((u*cos-w*sin,w*cos+u*sin),-1).to(dtype)
     q=rotate(cq,c.C_norm,c.C_bias); k=rotate(bk,c.B_norm,c.B_bias)
-    outputs=[]; ss=state.ssm; pk=state.k; pv=state.v
+    outputs=[]; ss=state.ssm; low=state.ssm_low; pk=state.k; pv=state.v
     for start in range(0,t,chunk_size):
         sl=slice(start,min(t,start+chunk_size))
         operands=(q,k,v,log_a,beta,gamma)
@@ -281,7 +291,7 @@ def parallel_prefill_features(mixer, x, state=None, chunk_size=32, *, chunk_fn=N
                 u[:,sl].clone(memory_format=torch.contiguous_format)
                 for u in operands
             )
-        o,ss=chunk_fn(qt,kt,vt,pk,pv,ss,at,bt,gt,c.mimo_x)
+        o,ss,low=chunk_fn(qt,kt,vt,pk,pv,ss,at,bt,gt,c.mimo_x,low)
         # Carry owning K/V snapshots rather than views into prior tiles.
         # clone is differentiable; do not detach recurrent state.
         pk=kt[:,-1].to(state.k.dtype).clone(memory_format=torch.contiguous_format)
@@ -296,7 +306,7 @@ def parallel_prefill_features(mixer, x, state=None, chunk_size=32, *, chunk_fn=N
         zg=z.float().unsqueeze(2)*c.mimo_z.permute(1,0,2).float()[None,None]
         y=mimo_rank_contract(o*zg*zg.sigmoid(),c.mimo_o.permute(1,0,2).float())
     # The rank contraction must finish in FP32 before the projection cast.
-    return y.reshape(b,t,c.d_inner),CPUMamba3State(angle=angles[:,-1].clone(memory_format=torch.contiguous_format),ssm=ss,k=pk,v=pv)
+    return y.reshape(b,t,c.d_inner),CPUMamba3State(angle=angles[:,-1].clone(memory_format=torch.contiguous_format),ssm=ss,k=pk,v=pv,ssm_low=low)
 
 def project_mamba_features(mixer, features, dtype):
     return mixer.core.out_proj(features.to(dtype))
@@ -333,16 +343,16 @@ class AttentionMixer(nn.Module):
         r=self.core.config.partial_rotary_dim
         freq=pos.float()[:,None]*self.core.rotary.inv_freq.float()[None,:]
         while freq.ndim<x.ndim-1: freq=freq.unsqueeze(-2)
-        a,b=x[...,-r::2],x[...,-r+1::2]
-        co=freq.cos().to(x.dtype); si=freq.sin().to(x.dtype)*(-1 if inverse else 1)
-        return torch.cat((x[...,:-r],torch.stack((a*co-b*si,b*co+a*si),-1).flatten(-2)),dim=-1)
+        a,b=x[...,-r::2].float(),x[...,-r+1::2].float()
+        co=freq.cos(); si=freq.sin()*(-1 if inverse else 1)
+        return torch.cat((x[...,:-r],torch.stack((a*co-b*si,b*co+a*si),-1).flatten(-2).to(x.dtype)),dim=-1)
     def overlap(self,x,kvproj,gateproj,bias,norm,dim,rate,*,boundary=False):
         b,t,_=x.shape; n=t//rate; x=x[:,:n*rate]
-        kv=kvproj(x).reshape(b,n,rate,2*dim); gate=gateproj(x).reshape(b,n,rate,2*dim).float()+bias.float()
+        kv=compression_project(kvproj,x).reshape(b,n,rate,2*dim); gate=compression_project(gateproj,x).reshape(b,n,rate,2*dim)+bias.float()
         k0,k1=kv.split(dim,-1); g0,g1=gate.split(dim,-1)
         k=torch.cat((torch.cat((torch.zeros_like(k0[:,:1]),k0[:,:-1]),1),k1),2)
         g=torch.cat((torch.cat((torch.full_like(g0[:,:1],float('-inf')),g0[:,:-1]),1),g1),2)
-        summary=norm((k*g.float().softmax(2).to(k.dtype)).sum(2))
+        summary=norm(compression_pool(k,g,2,compressor_output_dtype(x)))
         if boundary:
             return summary,k0[:,-1] if n else None,g0[:,-1] if n else None
         return summary
@@ -353,7 +363,7 @@ class AttentionMixer(nn.Module):
         summary,prev_k,prev_g=self.overlap(x,kvproj,gateproj,bias,norm,dim,rate,boundary=True)
         summary=self.rope(summary,pos[::rate][:n])
         tail=x[:,n*rate:]
-        cache.seed(summary,kvproj(tail) if tail.shape[1] else None,gateproj(tail) if tail.shape[1] else None,prev_k,prev_g)
+        cache.seed(summary,compression_project(kvproj,tail) if tail.shape[1] else None,compression_project(gateproj,tail) if tail.shape[1] else None,prev_k,prev_g)
         return summary
     def forward(self,x,query,target,retrieval,*,cache=None):
         c=self.core; z=c.config; b,t,_=x.shape; pos=torch.arange(t,device=x.device); batch=torch.arange(b,device=x.device)
@@ -387,15 +397,15 @@ class AttentionMixer(nn.Module):
         if self.mode!='csa':
             kv,gate,bias,norm=self.hca_parameters()
             hx=x[:,:t//h*h]
-            hk=kv(hx).reshape(b,t//h,h,z.head_dim)
-            hg=gate(hx).reshape_as(hk).float()+bias.float()
-            hca=self.rope(norm((hk*hg.softmax(2).to(hk.dtype)).sum(2)),pos[::h][:t//h])
+            hk=compression_project(kv,hx).reshape(b,t//h,h,z.head_dim)
+            hg=compression_project(gate,hx).reshape_as(hk)+bias.float()
+            hca=self.rope(norm(compression_pool(hk,hg,2,local.dtype)),pos[::h][:t//h])
         if cache is not None:
             keep=min(t,cache.window)
             cache.local.index_copy_(1,pos[-keep:]%cache.window,local[:,-keep:])
             if self.mode!='csa':
                 tail=x[:,t//h*h:]
-                cache.hca.seed(hca,kv(tail) if tail.shape[1] else None,gate(tail) if tail.shape[1] else None)
+                cache.hca.seed(hca,compression_project(kv,tail) if tail.shape[1] else None,compression_project(gate,tail) if tail.shape[1] else None)
         hpos=torch.arange(hca.shape[1],device=x.device)
         out=[]
         for start in range(0,t,128):
@@ -547,9 +557,9 @@ def original_attention_forward(self,x,query,target,retrieval):
         memory=c._compress_main(row,pos)
         if self.mode=='fused':
             h=z.hca_compress_rate; n=row.shape[0]//h
-            hx=row[:n*h]; hk=self.hca_kv(hx).reshape(n,h,z.head_dim)
-            hg=self.hca_gate(hx).reshape_as(hk).float()+self.hca_bias.float()
-            hca=c._rope(self.hca_norm((hk*hg.softmax(1).to(hk.dtype)).sum(1)).unsqueeze(1),pos[::h][:n]).squeeze(1)
+            hx=row[:n*h]; hk=compression_project(self.hca_kv,hx).reshape(n,h,z.head_dim)
+            hg=compression_project(self.hca_gate,hx).reshape_as(hk)+self.hca_bias.float()
+            hca=c._rope(self.hca_norm(compression_pool(hk,hg,1,local.dtype)).unsqueeze(1),pos[::h][:n]).squeeze(1)
         if self.mode!='hca':
             ik=c._index_keys(row,pos)
             iq=c._rope(c.index_q_proj(qr).reshape(row.shape[0],z.index_n_heads,z.index_head_dim),pos)

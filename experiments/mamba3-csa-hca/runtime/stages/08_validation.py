@@ -51,7 +51,7 @@ if SETTINGS.mode=='inference' and TARGET!='cpu_int8':
             else:
                 c=b.mixer.config; tile=min(capacity,policy["prefill_tile_tokens"]); scan=min(tile,policy["ssd_chunk_tokens"])
                 # Bound projected q/k, rotary, MIMO intermediates, and tile outputs in addition to the old SSD estimate.
-                work=max(work,4*(12*min(16,c.nheads)*scan*c.headdim*c.d_state+8*c.nheads*c.headdim*c.d_state+8*c.nheads*scan*c.mimo_rank*c.d_state+8*c.nheads*(scan*c.mimo_rank)**2+8*c.nheads*scan*c.mimo_rank*(c.d_state+c.headdim)+12*capacity*c.d_model+tile*c.nheads*c.mimo_rank*(8*c.d_state+8*c.headdim)))
+                work=max(work,4*(24*min(16,c.nheads)*scan*c.headdim*c.d_state+8*c.nheads*c.headdim*c.d_state+8*c.nheads*scan*c.mimo_rank*c.d_state+8*c.nheads*(scan*c.mimo_rank)**2+8*c.nheads*scan*c.mimo_rank*(c.d_state+c.headdim)+12*capacity*c.d_model+tile*c.nheads*c.mimo_rank*(8*c.d_state+8*c.headdim)))
             work=max(work,4*capacity*(b.mlp_fc1_weight.shape[0]+b.mlp_fc2_weight.shape[0])*3)
         return {'resident_weight_logical_bytes':weights,'persistent_cache_bytes':cache,'estimated_workspace_bytes':work,'reserve_bytes':MEMORY_RESERVE_BYTES,'additional_bytes':cache+work+MEMORY_RESERVE_BYTES}
 
@@ -168,11 +168,12 @@ if SETTINGS.mode=='inference' and TARGET!='cpu_int8':
 
     def qualified_functions():
         from iq_runtime.model import affine_tree_factors, compose_state_affine, affine_lane_prefix, affine_bank_prefix, affine_state_prefix, rotary_phase_prefix
-        from iq_model.state.ssd_decay import affine_decay_apply, affine_decay_normalize, affine_decay_factors, affine_decay_from_log, apply_decay_factors
+        from iq_model.state.ssd_decay import affine_decay_apply, affine_decay_normalize, affine_decay_factors, affine_decay_from_log, apply_decay_factors, canonical_softplus, heavy_tail_activation, trapezoid_coefficients
+        from iq_model.attention.compressed import compression_project, compression_pool, compressor_output_dtype
         from iq_runtime.cache import chronological_topk, chronological_ring_positions
         from iq_model.state.mamba3_cpu import trapezoid_state_sum
-        from iq_model.norm import _two_sum
-        funcs=[verify_ssd_state_arithmetic,affine_decay_apply,affine_decay_normalize,affine_decay_factors,affine_decay_from_log,apply_decay_factors,affine_tree_factors,compose_state_affine,affine_lane_prefix,affine_bank_prefix,affine_state_prefix,trapezoid_state_sum,_two_sum,rotary_phase_prefix,chronological_topk,chronological_ring_positions,rms_norm_fp32,store_recurrent_state,dense_mamba_decode,dense_mamba_decode_features,dense_mamba_decode_output,dense_mamba_prefill_features,dense_mamba_prefill_projection,prefill_mamba_block,dense_attention_decode,stop_token_ids,verified_trajectory,AttentionCache.advance,residual_mlp,prefill_recurrent,select_token,native_token_statistics,fixed_ssd_chunk,parallel_chunk,parallel_prefill,parallel_prefill_features,project_mamba_features,mimo_rank_contract,recurrent_step,fp32_einsum,fused_attention_values,compile_inference_graph,CompressorCache.seed,AttentionCache.prefill,stable_topk,CompressorCache.__init__,CompressorCache.append,AttentionCache.__init__,AttentionCache.forward,IQSession.__init__,IQSession.run,AttentionCache.static_decode,AttentionCache.decode,CompressorCache.static_append,memory_admission,reference_logits,original_attention_forward,check_close,qualify_live_prefill,reference_with_block_inputs,qualify_decode_blocks,qualify_decode_block,type(model).forward,type(model.blocks[0]).forward]
+        from iq_model.norm import _two_sum, _two_product
+        funcs=[verify_ssd_state_arithmetic,affine_decay_apply,affine_decay_normalize,affine_decay_factors,affine_decay_from_log,apply_decay_factors,canonical_softplus,heavy_tail_activation,trapezoid_coefficients,compression_project,compression_pool,compressor_output_dtype,affine_tree_factors,compose_state_affine,affine_lane_prefix,affine_bank_prefix,affine_state_prefix,trapezoid_state_sum,_two_sum,_two_product,rotary_phase_prefix,chronological_topk,chronological_ring_positions,rms_norm_fp32,store_recurrent_state,dense_mamba_decode,dense_mamba_decode_features,dense_mamba_decode_output,dense_mamba_prefill_features,dense_mamba_prefill_projection,prefill_mamba_block,dense_attention_decode,stop_token_ids,verified_trajectory,AttentionCache.advance,residual_mlp,prefill_recurrent,select_token,native_token_statistics,fixed_ssd_chunk,parallel_chunk,parallel_prefill,parallel_prefill_features,project_mamba_features,mimo_rank_contract,recurrent_step,fp32_einsum,fused_attention_values,compile_inference_graph,CompressorCache.seed,AttentionCache.prefill,stable_topk,CompressorCache.__init__,CompressorCache.append,AttentionCache.__init__,AttentionCache.forward,IQSession.__init__,IQSession.run,AttentionCache.static_decode,AttentionCache.decode,CompressorCache.static_append,memory_admission,reference_logits,original_attention_forward,check_close,qualify_live_prefill,reference_with_block_inputs,qualify_decode_blocks,qualify_decode_block,type(model).forward,type(model.blocks[0]).forward]
         funcs.extend(f for b in model.blocks if b.i in LAYERS for f in (type(b.mixer).forward,type(b.mixer).rope,type(b.mixer).overlap,type(b.mixer).overlap_memory))
         funcs.extend(type(b.mixer.core).step for b in model.blocks if b.i not in LAYERS)
         return funcs
@@ -237,7 +238,7 @@ if SETTINGS.mode=='inference' and TARGET!='cpu_int8':
                     for piece in x.split(1,dim=1):
                         y,recurrent=recurrent_step(m,piece,recurrent); actual.append(y)
                     check_close(f'mimo_{b.i}_outputs',torch.cat(actual,1),expected)
-                    for key in ('angle','ssm','k','v'): check_close(f'mimo_{b.i}_{key}',getattr(recurrent,key),getattr(st,key))
+                    for key in ('angle','ssm','ssm_low','k','v'): check_close(f'mimo_{b.i}_{key}',getattr(recurrent,key),getattr(st,key))
                     if TARGET=='tpu':
                         # Transfer one mixer at a time, compare on CPU using FP32 recurrence from pinned source.
                         cpu_m=Mamba3CPU(c,layer_idx=m.layer_idx,dtype=torch.float32,device='cpu')
@@ -245,7 +246,7 @@ if SETTINGS.mode=='inference' and TARGET!='cpu_int8':
                         cx=x.cpu().float(); cst=CPUMamba3State.create(1,c,device='cpu',kv_dtype=torch.float32)
                         cpu_out,cst=cpu_m.prefill(cx,cst)
                         check_close(f'mimo_{b.i}_cpu_fp32',torch.cat(actual,1).cpu(),cpu_out)
-                        for key in ('angle','ssm','k','v'): check_close(f'mimo_{b.i}_cpu_fp32_{key}',getattr(recurrent,key).cpu(),getattr(cst,key))
+                        for key in ('angle','ssm','ssm_low','k','v'): check_close(f'mimo_{b.i}_cpu_fp32_{key}',getattr(recurrent,key).cpu(),getattr(cst,key))
                         del cpu_m,cx,cst,cpu_out
                     del x,expected,st,initial,recurrent,actual,y
 

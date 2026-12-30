@@ -19,7 +19,7 @@ class SSDBoundaryTests(unittest.TestCase):
         )
         names = (
             "q", "k", "v", "old_k", "old_v", "initial",
-            "log_a", "beta", "gamma", "mimo_x",
+            "log_a", "beta", "gamma", "mimo_x", "initial_low",
         )
         for dtype in (torch.float32, torch.bfloat16):
             for batch in (1, 4):
@@ -74,7 +74,7 @@ class SSDBoundaryTests(unittest.TestCase):
                                 mixer, piece, state, chunk_size=8,
                                 chunk_fn=checked_chunk,
                             )
-                            for tensor in (state.angle, state.ssm, state.k, state.v):
+                            for tensor in (state.angle, state.ssm, state.ssm_low, state.k, state.v):
                                 self.assertTrue(tensor.requires_grad)
                                 self.assertTrue(tensor.is_contiguous())
                                 self.assertEqual(tensor.storage_offset(), 0)

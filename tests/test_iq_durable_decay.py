@@ -25,8 +25,10 @@ class DecayTests(unittest.TestCase):
             torch.testing.assert_close(final,state,atol=1e-6,rtol=1e-6)
 
     @staticmethod
-    def oracle(q,k,v,old_k,old_v,initial,log_a,beta,gamma,mx):
-        state=initial.double();pk=old_k.double();pv=old_v.double();out=[]
+    def oracle(q,k,v,old_k,old_v,initial,log_a,beta,gamma,mx,initial_low=None):
+        state=initial.double();
+        if initial_low is not None: state=state+initial_low.double()
+        pk=old_k.double();pv=old_v.double();out=[]
         weights=mx.double().permute(1,0,2)
         for i in range(q.shape[1]):
             state=state*log_a[:,i,:,None,None].double().exp()
@@ -35,8 +37,10 @@ class DecayTests(unittest.TestCase):
                 state=state+gamma[:,i,:,None,None].double()*current.unsqueeze(-1)*k[:,i,rank].double().unsqueeze(-2)
                 state=state+beta[:,i,:,None,None].double()*previous.unsqueeze(-1)*pk[:,rank].unsqueeze(-2)
             out.append((state[:,None]*q[:,i].double().unsqueeze(-2)).sum(-1))
-            pk=k[:,i].double();pv=v[:,i].double()
-        return torch.stack(out,1).float(),state.float()
+            pk=k[:,i].to(old_k.dtype).double();pv=v[:,i].to(old_v.dtype).double()
+        result=torch.stack(out,1).float(),state.float()
+        if initial_low is not None: return (*result,(state-state.float().double()).float())
+        return result
 
     @torch.inference_mode()
     def test_mixed_decay_bf16_rank4_with_nonzero_boundary(self):
@@ -69,8 +73,8 @@ class DecayTests(unittest.TestCase):
         actual=torch.autograd.grad(y.square().sum()+st.square().sum(),args)
         y,st=self.oracle(*args)
         expected=torch.autograd.grad(y.square().sum()+st.square().sum(),args)
-        for a,b in zip(actual,expected):
-            torch.testing.assert_close(a,b,atol=1e-6,rtol=2e-5)
+        for a,ref in zip(actual,expected):
+            torch.testing.assert_close(a,ref,atol=1e-6,rtol=2e-5)
 
     @torch.inference_mode()
     def test_fullgraph_capture_with_aot_eager(self):

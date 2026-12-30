@@ -153,7 +153,7 @@ class StateFirstTests(unittest.TestCase):
         from iq_runtime.qualification import verify_ssd_state_arithmetic
         for dtype in (torch.bfloat16,torch.float16):
             result=verify_ssd_state_arithmetic(torch.device('cpu'),dtype,'aot_eager',False)
-            self.assertEqual(result,{'eager':True,'compiled':True,'cancellation':True,'scaled_decay':True,'leaf_decay':True})
+            self.assertEqual(result,{'eager':True,'compiled':True,'cancellation':True,'scaled_decay':True,'leaf_decay':True,'boundary_carry':True})
 
     @torch.inference_mode()
     def test_full_production_ssd_geometry_against_fp64_oracle(self):
