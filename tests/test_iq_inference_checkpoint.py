@@ -12,7 +12,7 @@ import torch
 from iq_runtime.config import Settings, FUSED_PREFIX, PREFIX, ARCHITECTURE, SCHEMA, KNOWN_MANIFEST_SHA, LEGACY_ROOT_SHA, MIN_STEP, positions, LAYERS
 from iq_runtime.checkpoint import select_inference_manifest
 from iq_runtime.model import AttentionMixer, checkpoint_attention_modes, original_attention_forward
-from iq_runtime.cache import AttentionCache
+from iq_runtime.cache import PagedAttentionKernels, AttentionCache
 from tests.test_iq_alternating_attention import config, source
 
 
@@ -67,7 +67,7 @@ class InferenceCheckpointTests(unittest.TestCase):
             eager=AttentionCache(m,256,torch.device('cpu'),torch.float32)
             captured=AttentionCache(m,256,torch.device('cpu'),torch.float32)
             eager.prefill(m,x[:,:127]);captured.prefill(m,x[:,:127])
-            graph=torch.compile(captured.static_decode,backend='eager',fullgraph=True,dynamic=False)
+            graph=PagedAttentionKernels('eager')
             for token in x[:,127:].split(1,dim=1):
                 torch.testing.assert_close(captured.decode(m,token,compiled=graph),eager.decode(m,token),atol=0,rtol=0)
 

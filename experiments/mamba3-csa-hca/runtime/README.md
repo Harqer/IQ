@@ -151,18 +151,24 @@ state, rotary phase, compressor overlap/tail, and all learned parameters are
 unchanged. The page limit is derived from the admitted context and each
 compressor's rate, never from the number of currently resident pages.
 
-Dynamic attention reads a chronological live-prefix view; the fixed-shape
-compiled decode graph receives an ephemeral contiguous staging bank with
-the original capacity and masks, then commits only newly emitted summaries.
-When a single page already has the graph's full geometry it is used directly.
-This preserves the global softmax, BF16 probability rounding, selection
-tie-breaker, and reduction order. It does not introduce a native paged
-attention kernel: multi-page staging still copies the active history, and the
-static graph retains its capacity-shaped scratch requirement. The admission
-estimate includes the largest one-layer staging bank separately from the
-maximum persistent cache. No per-token recompilation is needed as pages grow.
+Decode reads the compressed KV and index rows directly from resident pages.
+CSA merges page candidates into a global chronological top-k (earlier rows
+win ties), retaining at most one page plus top-k vectors. HCA computes a
+single global softmax over local, selected CSA, HCA, and sink logits. Only
+scalar HCA logits/probabilities grow with live history; values are reduced
+one page at a time in FP32 with compensated accumulation. Probabilities are
+rounded to the activation dtype before weighted sums, as in training.
+Canonical 256-row contraction tiles ensure page-layout-independent replay;
+a short final page or alternative physical layout is reblocked one tile at
+a time. No history-sized vector staging or capacity-shaped decode graph
+remains. Tensor-only kernels are compiled separately from the host page
+scheduler, so short requests no longer need a maximum-context allocation
+bucket or a completed summary. The admission estimate includes page workspace and scalar
+softmax separately from the maximum persistent cache. Full-prefix prefill
+and its independent reference still require their original workspace.
 
-Snapshots contain chronological live summaries only, with lossless dtype and
+Snapshots copy live summary pages directly into chronological host storage
+(without assembling a dense accelerator tensor), with lossless dtype and
 the exact compressor tails and recurrent state. Restore validates shape,
 position, dtype, and finiteness before filling pages; old dense snapshots
 with zero unused slots remain readable when the session identity otherwise

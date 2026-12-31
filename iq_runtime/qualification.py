@@ -46,18 +46,8 @@ def qualify_decode_block(session,block,residual,check):
         if session.static_decode:
             p=torch.tensor([state.pos],device=session.device,dtype=torch.long)
             ec,eh=state.emits()
-            a.prepare_static()
-            try:
-                eager=dense_attention_decode(block,residual,a,p,ec,eh,session.dtype)
-                a.advance()
-            finally:
-                a.release_static()
-            b.prepare_static()
-            try:
-                production=(session.attention_decode or dense_attention_decode)(block,residual,b,p,ec,eh,session.dtype)
-                b.advance()
-            finally:
-                b.release_static()
+            eager=dense_attention_decode(block,residual,a,p,ec,eh,session.dtype)
+            production=(session.attention_decode or dense_attention_decode)(block,residual,b,p,ec,eh,session.dtype)
         else:
             # Non-static production uses the canonical dynamic cache path.
             norm=rms_norm_fp32(residual.to(session.dtype),block.norm_weight,eps=1e-5)
@@ -67,7 +57,10 @@ def qualify_decode_block(session,block,residual,check):
         check(label+'_local',b.local,a.local)
         for name,ca in a.compressors():
             cb=getattr(b,name)
-            _compare_cache_tensor(label+'_'+name+'_pool',cb.values(),ca.values(),check)
+            if ca.count!=cb.count or ca.bank.used!=cb.bank.used or len(ca.bank.pages)!=len(cb.bank.pages):
+                raise AssertionError(label+'_'+name+' page boundary mismatch')
+            for n,(ap,bp) in enumerate(zip(ca.bank.pages,cb.bank.pages,strict=True)):
+                _compare_cache_tensor(label+'_'+name+'_page_'+str(n),bp,ap,check)
             for key,tensor in vars(ca).items():
                 if torch.is_tensor(tensor):
                     _compare_cache_tensor(label+'_'+name+'_'+key,getattr(cb,key),tensor,check)

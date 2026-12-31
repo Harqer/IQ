@@ -153,11 +153,11 @@ def prefill_mamba_block(block,residual,state,prefill,tile_fn,project_fn,mlp_fn,t
     return mlp_fn(block,outputs[0] if len(outputs)==1 else torch.cat(outputs,1),dtype)
 
 
-def dense_attention_decode(block,residual,state,p,emit_csa,emit_hca,dtype):
-    """Compile attention, both norms, residuals and MLP as one fixed-shape block."""
-    x=rms_norm_fp32(residual.to(dtype),block.norm_weight,eps=1e-5)
-    y=state.static_decode(block.mixer,x,p,emit_csa,emit_hca)
-    return residual_mlp(block,residual+y.float(),dtype)
+def dense_attention_decode(block,residual,state,p,emit_csa,emit_hca,dtype,kernels=None):
+    """Page-aware block with separately compiled fixed-shape tensor kernels."""
+    x=(attention_input_norm if kernels is None else kernels.norm)(block,residual,dtype)
+    y=state.static_decode(block.mixer,x,p,emit_csa,emit_hca,kernels)
+    return (residual_mlp if kernels is None else kernels.mlp)(block,residual+y.float(),dtype)
 
 
 def stop_token_ids(tokenizer):
@@ -221,8 +221,8 @@ class SummaryPages:
     """Resident compressed rows, allocated in independent bounded pages.
 
     Logical offsets are unchanged by allocation. No historical page is moved,
-    evicted, quantized or resized. The existing attention contractions consume
-    a contiguous chronological view (temporary, not persistent).
+    evicted, quantized or resized. Decode traverses resident pages directly.
+    A contiguous logical view is reserved for serialization and diagnostics.
     """
     def __init__(self, capacity: int, dim: int, device: torch.device,
                  dtype: torch.dtype, page_rows: int = SUMMARY_PAGE_ROWS):
@@ -278,30 +278,42 @@ class SummaryPages:
             return self.pages[0][:, :tail]
         return torch.cat((*self.pages[:n-1], self.pages[n-1][:, :tail]), dim=1)
 
-    def stage(self, count: int) -> torch.Tensor:
-        """Fixed-capacity transient bank for the unchanged compiled graph.
+    def live_pages(self):
+        """Yield chronological pages and live row counts, without copying."""
+        for start in range(0,self.used,self.page_rows):
+            page=self.pages[start//self.page_rows]
+            yield start,page,min(page.shape[1],self.used-start)
 
-        Shape does not depend on page count; no recompile at page boundaries.
-        Copy valid history only, then zero the masked unused suffix. The graph
-        writes at most one new row, which is committed back by the caller.
+    def attention_pages(self):
+        """Canonical 256-row contraction tiles, independent of storage layout.
+
+        Default full resident pages are used directly. A short physical tail
+        or nondefault restored layout is reblocked one tile at a time. This
+        keeps FP32 reduction geometry (and checkpoint replay) deterministic
+        without historical-bank staging or capacity-dependent padding.
         """
-        self.resident_rows(count)
-        if count != self.used:
-            raise RuntimeError("static summary boundary mismatch")
-        if len(self.pages) == 1 and self.pages[0].shape[1] == self.capacity:
-            # The single page is already the exact static graph geometry.
-            return self.pages[0]
-        out = torch.empty((1, self.capacity, self.dim), device=self.device, dtype=self.dtype)
-        offset = 0
-        for page in self.pages:
-            n = min(count - offset, page.shape[1])
-            if n <= 0:
-                break
-            out[:, offset:offset+n].copy_(page[:, :n])
-            offset += n
-        if offset != count:
-            raise RuntimeError("summary pages not resident")
-        out[:,count:].zero_()
+        for start in range(0,self.used,SUMMARY_PAGE_ROWS):
+            n=min(SUMMARY_PAGE_ROWS,self.used-start)
+            if self.page_rows==SUMMARY_PAGE_ROWS:
+                page=self.pages[start//SUMMARY_PAGE_ROWS]
+                if page.shape[1]==SUMMARY_PAGE_ROWS:
+                    yield start,page,n
+                    continue
+            tile=torch.zeros((1,SUMMARY_PAGE_ROWS,self.dim),device=self.device,dtype=self.dtype)
+            copied=0
+            while copied<n:
+                i,slot=divmod(start+copied,self.page_rows)
+                page=self.pages[i]
+                length=min(n-copied,page.shape[1]-slot)
+                tile[:,copied:copied+length].copy_(page[:,slot:slot+length])
+                copied+=length
+            yield start,tile,n
+
+    def snapshot_cpu(self):
+        """Serialize the logical prefix directly to host storage page by page."""
+        out=torch.empty((1,self.used,self.dim),device='cpu',dtype=self.dtype)
+        for start,page,n in self.live_pages():
+            out[:,start:start+n].copy_(page[:,:n].to("cpu"))
         return out
 
     def bytes(self) -> int:
@@ -316,7 +328,6 @@ class CompressorCache:
         self.rate, self.dim, self.overlap = rate, dim, overlap
         width = dim * (2 if overlap else 1)
         self.bank = SummaryPages(capacity//rate, dim, device, dtype, page_rows)
-        self.pool: torch.Tensor | None = None  # transient static-graph staging only
         self.pending_k = torch.zeros((1, rate, width), device=device, dtype=torch.float32)
         self.pending_g = torch.zeros((1, rate, width), device=device, dtype=torch.float32)
         self.prev_k = torch.zeros((1, rate, dim), device=device, dtype=torch.float32) if overlap else None
@@ -386,7 +397,6 @@ class CompressorCache:
 
     def static_append(self, kv, gate, bias, norm, rope, pos, emit):
         r, d = self.rate, self.dim
-        assert self.pool is not None
         slot=(pos % r).reshape(1)
         self.pending_k.index_copy_(1,slot,kv.float())
         self.pending_g.index_copy_(1,slot,gate.float())
@@ -399,30 +409,134 @@ class CompressorCache:
                 self.prev_k.copy_(k0); self.prev_g.copy_(g0)
             else:
                 kk,gg=k,g
-            summary=norm(compression_pool(kk,gg,1,self.pool.dtype,keepdim=True))
+            summary=norm(compression_pool(kk,gg,1,self.bank.dtype,keepdim=True))
             group=(pos//r).reshape(1)
-            self.pool.index_copy_(1,group,rope(summary,group*r))
+            return rope(summary,group*r)
+        return None
 
     def values(self):
         return self.bank.values(self.count)
 
-    def prepare_static(self):
-        if self.pool is not None:
-            raise RuntimeError("static staging already active")
-        self.pool = self.bank.stage(self.count)
-
-    def finish_static(self, next_count):
-        if self.pool is None or next_count not in (self.count, self.count + 1):
+    def commit_static(self, summary, position):
+        count,tail=divmod(position,self.rate)
+        if count-self.count != int(summary is not None):
             raise RuntimeError("invalid static cache commit")
-        if next_count > self.count:
-            # Source may already be the sole physical page; copying the same
-            # row is harmless and keeps one append/commit invariant.
-            self.bank.write(self.count, self.pool[:, self.count:next_count])
-        self.pool = None
+        if summary is not None:
+            self.bank.write(self.count,summary)
+        self.count,self.tail=count,tail
 
     def fixed_bytes(self):
         return sum(t.numel()*t.element_size() for t in
                    (self.pending_k, self.pending_g, self.prev_k, self.prev_g) if t is not None)
+
+
+def page_index_scores(iq, iw, page):
+    return (F.relu(fp32_einsum('bqhd,bkd->bqhk',iq,page))*page.shape[-1]**-0.5*iw.unsqueeze(-1)).sum(2)
+
+
+def page_attention_scores(q, page, scale):
+    return fp32_einsum('bqhd,bkd->bqhk',q,page)*scale
+
+
+def page_attention_sum(weights, page):
+    return fp32_einsum('bqhk,bkd->bqhd',weights,page)
+
+
+def paged_csa_selection(csa, index, iq, iw, p, topk, score_fn=page_index_scores):
+    """Merge chronological page-local candidates by global index score.
+
+    Never concatenate all historical vectors. At most topk plus one page
+    participates in a merge. Future or uncommitted slots are excluded.
+    """
+    if csa.count!=index.count:
+        raise RuntimeError("CSA and index page geometry mismatch")
+    b,t=1,p.numel()
+    k=min(topk,csa.count)
+    best_scores=iq.new_empty((b,t,0),dtype=torch.float32)
+    best_ids=p.new_empty((b,t,0))
+    best_values=iq.new_empty((b,t,0,csa.dim),dtype=csa.bank.dtype)
+    for (start,keys,n),(idx_start,ik,idx_n) in zip(csa.bank.attention_pages(),index.bank.attention_pages(),strict=True):
+        if (start,n)!=(idx_start,idx_n):
+            raise RuntimeError("CSA and index page boundary mismatch")
+        ids=torch.arange(start,start+n,device=p.device).view(1,1,n).expand(b,t,n)
+        allowed=ids<(p.view(1,t,1)+1)//csa.rate
+        # Scores do not select membership when the entire live bank fits.
+        scores=score_fn(iq,iw,ik)[...,:n] if csa.count>topk else best_scores.new_zeros((b,t,n))
+        scores=scores.masked_fill(~allowed,-torch.inf)
+        values=keys[:,:n,None,:].transpose(1,2).expand(b,t,n,csa.dim)
+        scores=torch.cat((best_scores,scores),-1)
+        ids=torch.cat((best_ids,ids),-1)
+        values=torch.cat((best_values,values),2)
+        take=chronological_topk(scores,min(k,scores.shape[-1]))
+        best_scores=scores.gather(-1,take)
+        best_ids=ids.gather(-1,take)
+        best_values=values.gather(2,take[...,None].expand(-1,-1,-1,csa.dim))
+    return best_values,best_ids<(p.view(1,t,1)+1)//csa.rate
+
+
+def paged_attention_values(q, keys, selected, hca, p, local_mask, csa_mask, sinks, scale,
+                           score_fn=page_attention_scores, sum_fn=page_attention_sum):
+    """One global softmax, followed by page-wise weighted value sums.
+
+    Retain only scalar logits/probabilities over live HCA rows. This
+    preserves the canonical global softmax and BF16 probability rounding;
+    a one-pass online output accumulator would violate that rounding.
+    Key/value vector workspace is independent of historical page count.
+    """
+    sl=score_fn(q,keys,scale)
+    if local_mask is not None:
+        sl=sl.masked_fill(~local_mask,-torch.inf)
+    sc=(fp32_einsum('bqhd,bqkd->bqhk',q,selected)*scale).masked_fill(~csa_mask,-torch.inf) if selected.shape[2] else sl[...,:0]
+    parts=[sl,sc]
+    for start,page,n in (() if hca is None else hca.bank.attention_pages()):
+        allowed=torch.arange(start,start+n,device=p.device)<(p[:,None]+1)//hca.rate
+        parts.append(score_fn(q,page,scale)[...,:n].masked_fill(~allowed[None,:,None,:],-torch.inf))
+    parts.append(sinks.float()[None,None,:,None].expand(q.shape[0],q.shape[1],-1,1))
+    probs=torch.cat(parts,-1).softmax(-1).to(keys.dtype)
+    del parts
+    local_n,selected_n=keys.shape[1],selected.shape[2]
+    y=sum_fn(probs[...,:local_n].clone(memory_format=torch.contiguous_format),keys)
+    if selected_n:
+        y=y+fp32_einsum('bqhk,bqkd->bqhd',probs[...,local_n:local_n+selected_n],selected)
+    offset=local_n+selected_n
+    if hca is not None and hca.count:
+        total=torch.zeros_like(y)
+        error=torch.zeros_like(y)
+        for _,page,n in hca.bank.attention_pages():
+            w=probs[...,offset:offset+n]
+            if n<page.shape[1]:
+                w=F.pad(w,(0,page.shape[1]-n))
+            # Compensated FP32 summation across page contributions.
+            term=sum_fn(w.clone(memory_format=torch.contiguous_format),page)-error
+            updated=total+term
+            error=(updated-total)-term
+            total=updated
+            offset+=n
+        y=y+total
+    return y.to(keys.dtype)
+
+
+class PagedAttentionKernels:
+    """Compile tensor-only operations, never a Python loop over a page list."""
+    def __init__(self,backend=None):
+        def kernel(fn):
+            return fn if backend is None else compile_inference_graph(fn,backend)
+        self.features=kernel(AttentionCache.static_features)
+        self.index_scores=kernel(page_index_scores)
+        self.scores=kernel(page_attention_scores)
+        self.value_sum=kernel(page_attention_sum)
+        self.output=kernel(attention_output)
+        self.norm=kernel(attention_input_norm)
+        self.mlp=kernel(residual_mlp)
+
+
+def attention_output(m,y,p):
+    z=m.core.config
+    return m.core.output(m.rope(y,p,inverse=True).reshape(-1,z.num_attention_heads,z.head_dim)).reshape(y.shape[0],y.shape[1],-1)
+
+
+def attention_input_norm(block,residual,dtype):
+    return rms_norm_fp32(residual.to(dtype),block.norm_weight,eps=1e-5)
 
 
 class AttentionCache:
@@ -486,112 +600,70 @@ class AttentionCache:
             kv,gate,bias,norm=m.hca_parameters()
             self.hca.append(compression_project(kv,x),compression_project(gate,x),bias,norm,m.rope)
             assert self.hca.count==(self.pos+t)//z.hca_compress_rate
-        hca=self.hca.values() if self.hca is not None else local[:,:0]
-        if self.csa is None:
-            selected=local[:,None,:0].expand(b,t,0,z.head_dim)
-            valid=torch.zeros((b,t,0),device=x.device,dtype=torch.bool)
-        else:
-            assert self.index is not None
-            if self.index.count>z.index_topk:
-                ik=self.index.values()
-                iq=m.rope(c.index_q_proj(qr).reshape(b,t,z.index_n_heads,z.index_head_dim),p)
-                iw=c.index_weight_proj(x).float()*z.index_n_heads**-0.5
-                scores=F.relu(fp32_einsum('bqhd,bkd->bqhk',iq,ik))*z.index_head_dim**-0.5
-                allowed=torch.arange(self.index.count,device=x.device)[None,:]<(p[:,None]+1)//z.csa_compress_rate
-                scores=(scores*iw.unsqueeze(-1)).sum(2).masked_fill(~allowed[None],-torch.inf)
-                top=chronological_topk(scores,z.index_topk)
-                valid=top<(p[None,:,None]+1)//z.csa_compress_rate
-                selected=self.csa.values()[torch.arange(b,device=x.device)[:,None,None],top]
-            else:
-                selected=self.csa.values()[:,None].expand(b,t,-1,-1)
-                valid=(torch.arange(self.csa.count,device=x.device)[None,None,:]<(p[None,:,None]+1)//z.csa_compress_rate)
+        selected,valid=self.select_csa(m,x,qr,p)
         lm=None if keypos is None else ((keypos[None,:]<=p[:,None])&(keypos[None,:]>p[:,None]-self.window))[None,:,None,:]
-        hm=torch.arange(hca.shape[1],device=x.device)[None,:]<(p[:,None]+1)//z.hca_compress_rate
-        y=fused_attention_values(q,keys,selected,hca,lm,valid[:,:,None,:],hm[None,:,None,:],c.sinks,c.scale)
-        y=c.output(m.rope(y,p,inverse=True).reshape(b*t,z.num_attention_heads,z.head_dim)).reshape(b,t,-1)
+        y=paged_attention_values(q,keys,selected,self.hca,p,lm,valid[:,:,None,:],c.sinks,c.scale)
+        y=attention_output(m,y,p)
         if not decode: self.local.index_copy_(1,p%self.window,local)
         self.pos+=t
         return y
 
 
-    def static_decode(self,m,x,p,emit_csa,emit_hca):
-        """Fixed-shape tensor graph; absolute position is a tensor, not a guard.
-        Three scheduled variants: ordinary, CSA boundary, CSA/HCA boundary
-        (four variants if rates are not nested). Invalid slots are initialized
-        to zero and masked; no data-dependent slicing or scalar host reads.
-        """
+    def select_csa(self,m,x,qr,p,score_fn=page_index_scores):
+        c,z=m.core,m.core.config
+        if self.csa is None:
+            return self.local[:,None,:0].expand(1,p.numel(),0,z.head_dim),torch.zeros((1,p.numel(),0),device=p.device,dtype=torch.bool)
+        assert self.index is not None
+        if self.index.count>z.index_topk:
+            iq=m.rope(c.index_q_proj(qr).reshape(1,p.numel(),z.index_n_heads,z.index_head_dim),p)
+            iw=c.index_weight_proj(x).float()*z.index_n_heads**-0.5
+        else:
+            # All completed rows fit: index projections cannot affect selection.
+            iq=iw=x.new_empty((0,))
+        return paged_csa_selection(self.csa,self.index,iq,iw,p,z.index_topk,score_fn)
+
+    def static_features(self,m,x,p,emit_csa,emit_hca):
+        """Fixed-shape graph: only local ring and pending compressors."""
         c,z=m.core,m.core.config
         qr=c.q_a_norm(c.q_a_proj(x)); q=c.q_b_proj(qr).reshape(1,1,z.num_attention_heads,z.head_dim)
         if z.normalize_query_output: q=c.q_b_norm(q)
         q=m.rope(q,p); local=m.rope(c.kv_norm(c.kv_proj(x)),p)
         self.local.index_copy_(1,p%self.window,local)
+        cs=ix=hs=None
         if self.csa is not None:
             assert self.index is not None
-            self.csa.static_append(compression_project(c.compressor_kv_proj,x),compression_project(c.compressor_gate_proj,x),c.compressor_position_bias,c.compressor_kv_norm,m.rope,p,emit_csa)
-            self.index.static_append(compression_project(c.index_kv_proj,x),compression_project(c.index_gate_proj,x),c.index_position_bias,c.index_kv_norm,m.rope,p,emit_csa)
+            cs=self.csa.static_append(compression_project(c.compressor_kv_proj,x),compression_project(c.compressor_gate_proj,x),c.compressor_position_bias,c.compressor_kv_norm,m.rope,p,emit_csa)
+            ix=self.index.static_append(compression_project(c.index_kv_proj,x),compression_project(c.index_gate_proj,x),c.index_position_bias,c.index_kv_norm,m.rope,p,emit_csa)
         if self.hca is not None:
             kv,gate,bias,norm=m.hca_parameters()
-            self.hca.static_append(compression_project(kv,x),compression_project(gate,x),bias,norm,m.rope,p,emit_hca)
+            hs=self.hca.static_append(compression_project(kv,x),compression_project(gate,x),bias,norm,m.rope,p,emit_hca)
         slots=chronological_ring_positions(p,self.window,x.device)
         keys=self.local.index_select(1,slots)
-        if self.hca is not None:
-            assert self.hca.pool is not None
-        hca=self.hca.pool if self.hca is not None else local[:,:0]
-        assert hca is not None
-        if self.csa is None:
-            selected=local[:,None,:0]
-            valid=torch.zeros((1,1,0),device=x.device,dtype=torch.bool)
-        else:
-            assert self.index is not None and self.index.pool is not None and self.csa.pool is not None
-            ik=self.index.pool
-            allowed=torch.arange(ik.shape[1],device=x.device)<(p+1)//z.csa_compress_rate
-            if ik.shape[1]>z.index_topk:
-                iq=m.rope(c.index_q_proj(qr).reshape(1,1,z.index_n_heads,z.index_head_dim),p)
-                iw=c.index_weight_proj(x).float()*z.index_n_heads**-0.5
-                scores=(F.relu(fp32_einsum('bqhd,bkd->bqhk',iq,ik))*z.index_head_dim**-0.5*iw.unsqueeze(-1)).sum(2)
-                top=chronological_topk(scores.masked_fill(~allowed,-torch.inf),z.index_topk)
-                selected=self.csa.pool[:,top.reshape(-1)].unsqueeze(1)
-                valid=top<(p+1)//z.csa_compress_rate
-            else:
-                selected=self.csa.pool[:,None]; valid=allowed[None,None]
+        return qr,q,keys,cs,ix,hs
+
+    def static_decode(self,m,x,p,emit_csa,emit_hca,kernels=None):
+        """Host schedules resident pages; all compiled kernels are tensor-only."""
+        if self.pos>=self.capacity:
+            raise ValueError("attention capacity exceeded")
+        c=m.core
+        features=AttentionCache.static_features if kernels is None else kernels.features
+        qr,q,keys,cs,ix,hs=features(self,m,x,p,emit_csa,emit_hca)
+        for comp,row in ((self.csa,cs),(self.index,ix),(self.hca,hs)):
+            if comp is not None:
+                comp.commit_static(row,self.pos+1)
+        selected,valid=self.select_csa(m,x,qr,p,page_index_scores if kernels is None else kernels.index_scores)
         lm=torch.arange(self.window,device=x.device)<(p+1).clamp(max=self.window)
-        hm=torch.arange(hca.shape[1],device=x.device)<(p+1)//z.hca_compress_rate
-        y=fused_attention_values(q,keys,selected,hca,lm,valid[:,:,None,:],hm,c.sinks,c.scale)
-        return c.output(m.rope(y,p,inverse=True).reshape(1,z.num_attention_heads,z.head_dim)).reshape(1,1,-1)
+        y=paged_attention_values(q,keys,selected,self.hca,p,lm,valid[:,:,None,:],c.sinks,c.scale,
+            page_attention_scores if kernels is None else kernels.scores,page_attention_sum if kernels is None else kernels.value_sum)
+        y=(attention_output if kernels is None else kernels.output)(m,y,p)
+        self.pos+=1
+        return y
 
     def decode(self,m,x,compiled=None):
         if self.pos>=self.capacity: raise ValueError('attention capacity exceeded')
         p=torch.tensor([self.pos],device=x.device,dtype=torch.long)
         ec,eh=self.emits()
-        fn=compiled if compiled is not None else self.static_decode
-        self.prepare_static()
-        try:
-            y=fn(m,x,p,ec,eh)
-            self.advance()
-            return y
-        finally:
-            self.release_static()
-
-    def prepare_static(self):
-        if self.pos >= self.capacity:
-            raise ValueError("attention capacity exceeded")
-        try:
-            for _,comp in self.compressors():
-                comp.prepare_static()
-        except BaseException:
-            self.release_static()
-            raise
-
-    def release_static(self):
-        for _,comp in self.compressors():
-            comp.pool = None
-
-    def advance(self):
-        for _,comp in self.compressors():
-            count,tail=divmod(self.pos+1,comp.rate)
-            comp.finish_static(count)
-            comp.count,comp.tail=count,tail
-        self.pos+=1
+        return self.static_decode(m,x,p,ec,eh,compiled)
 
     def bytes(self):
         return self.local.numel()*self.local.element_size() + sum(
@@ -606,7 +678,7 @@ class AttentionCache:
 
     def check_storage(self):
         if any((comp.count,comp.tail)!=divmod(self.pos,comp.rate)
-               or comp.bank.used!=comp.count or comp.pool is not None
+               or comp.bank.used!=comp.count
                for _,comp in self.compressors()) or self.bytes()!=self.expected_bytes(self.pos):
             raise RuntimeError("attention page accounting mismatch")
 
@@ -620,11 +692,29 @@ def attention_bank_geometry(mixer):
     return geometry
 
 
-def attention_staging_budget(model, capacity, dtype, attention_layers):
-    """Conservative one-layer dense scratch bound; not persistent cache."""
+def attention_page_workspace_budget(model, capacity, dtype, attention_layers):
+    """Estimated one-token page workspace, including live scalar HCA logits.
+
+    This is a conservative tensor estimate, not a backend workspace bound.
+    It excludes full-prefix reference/prefill work (admitted separately).
+    """
     size=torch.empty((),dtype=dtype).element_size()
-    return max((sum(capacity//rate*dim*size for rate,dim,_ in attention_bank_geometry(b.mixer))
-                for b in model.blocks if b.i in attention_layers),default=0)
+    work=0
+    for b in model.blocks:
+        if b.i not in attention_layers:
+            continue
+        z=b.mixer.core.config
+        k=min(z.index_topk,capacity//z.csa_compress_rate) if b.mixer.mode!='hca' else 0
+        h=capacity//z.hca_compress_rate if b.mixer.mode!='csa' else 0
+        page=SUMMARY_PAGE_ROWS if k or h else 0
+        # index dot products, candidate merges/gathers, page casts, global
+        # scalar softmax buffers, local and selected value contractions.
+        work=max(work,8*page*z.index_n_heads+4*(k+page)*(z.head_dim*size+32)
+                 +8*page*max(z.head_dim,z.index_head_dim)
+                 +16*z.num_attention_heads*(z.sliding_window+k+h+1)
+                 +8*(z.sliding_window+k)*z.head_dim
+                 +16*z.num_attention_heads*z.head_dim)
+    return work
 
 
 def cache_budget(model, capacity, dtype, attention_layers):
@@ -688,7 +778,7 @@ class IQSession:
         if type(ssd_chunk_tokens) is not int or ssd_chunk_tokens not in (8,16,32) or ssd_chunk_tokens>prefill_tile_tokens: raise ValueError("invalid SSD scan chunk")
         self.ssd_chunk_tokens=8 if packed else ssd_chunk_tokens
         self.mamba_steps={}
-        self.attention_decode=compile_inference_graph(dense_attention_decode,compile_backend) if static_decode and compile_backend is not None else None
+        self.attention_decode=functools.partial(dense_attention_decode,kernels=PagedAttentionKernels(compile_backend)) if static_decode and compile_backend is not None else None
         self.mamba_decode: Callable[..., torch.Tensor] | None=dense_mamba_decode
         if mamba_compile_backend is not None and not packed:
             self.mamba_decode=functools.partial(dense_mamba_decode,
@@ -700,13 +790,12 @@ class IQSession:
         expected=cache_budget(model,alloc_capacity,dtype,self.attention_layers)
         if device.type=='cuda':
             free,_=torch.cuda.mem_get_info(device)
-            staging=attention_staging_budget(model,alloc_capacity,dtype,self.attention_layers)
-            if expected+staging > free: raise MemoryError(f'cache and staging need {expected+staging} bytes; free VRAM {free}')
+            workspace=attention_page_workspace_budget(model,alloc_capacity,dtype,self.attention_layers)
+            if expected+workspace > free: raise MemoryError(f'cache and decode workspace need {expected+workspace} bytes; free VRAM {free}')
         for b in model.blocks:
             if b.i in self.attention_layers:
                 if alloc_capacity>b.mixer.core.config.max_position_embeddings: raise ValueError('capacity exceeds architecture')
                 self.states[b.i]=AttentionCache(b.mixer,alloc_capacity,device,dtype)
-                if static_decode and alloc_capacity<max(comp.rate for _,comp in self.states[b.i].compressors()): raise ValueError("static cache requires at least one slot per compressor")
             else:
                 self.states[b.i]=state_type.create(1,b.mixer.config,device=device,kv_dtype=dtype)
                 if not packed:
@@ -768,13 +857,8 @@ class IQSession:
                         p=torch.tensor([state.pos],device=self.device,dtype=torch.long)
                         ec,eh=state.emits()
                         if state.pos!=self.pos or state.pos>=state.capacity: raise RuntimeError('attention position contract violated')
-                        state.prepare_static()
-                        try:
-                            with precision_scope(self.device,self.attention_precision):
-                                x=self.attention_decode(b,x,state,p,ec,eh,self.dtype)
-                            state.advance()
-                        finally:
-                            state.release_static()
+                        with precision_scope(self.device,self.attention_precision):
+                            x=self.attention_decode(b,x,state,p,ec,eh,self.dtype)
                         if observer is not None: observer(b,residual,x)
                         if self.trace:
                             if check_finite and not torch.isfinite(x).all().item(): raise FloatingPointError(f'nonfinite block {b.i}')

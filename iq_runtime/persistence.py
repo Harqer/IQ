@@ -84,13 +84,13 @@ class DurableStore:
         return dest
 
 # Cache tensors are serialized on CPU, never device handles or executable Python.
-def slots(session):
+def slots(session, *, snapshot=False):
     from .cache import AttentionCache
     for layer,state in sorted(session.states.items()):
         if isinstance(state,AttentionCache):
             yield f'{layer}.local',state.local
             for name,comp in state.compressors():
-                yield f'{layer}.{name}.pool',comp.values()
+                yield f'{layer}.{name}.pool',comp.bank.snapshot_cpu() if snapshot else comp.values()
                 for field in ('pending_k','pending_g','prev_k','prev_g'):
                     v=getattr(comp,field)
                     if v is not None: yield f'{layer}.{name}.{field}',v
@@ -144,7 +144,7 @@ def save_session(session,ids,generated,records,key,path):
         if isinstance(state,AttentionCache):
             state.check_storage()
             if state.pos!=session.pos or any((c.count,c.tail)!=divmod(session.pos,c.rate) for _,c in state.compressors()): raise ValueError('attention cache position mismatch')
-    data={'schema':1,'phase_format':'half-turn-pair-fp32-v1','attention_format':'logical-summary-rows-v1','key':key,'position':session.pos,'capacity':session.capacity,'generated':list(generated),'records':list(records),'tensors':{k:v.detach().to('cpu',copy=True) for k,v in slots(session)}}
+    data={'schema':1,'phase_format':'half-turn-pair-fp32-v1','attention_format':'logical-summary-rows-v1','key':key,'position':session.pos,'capacity':session.capacity,'generated':list(generated),'records':list(records),'tensors':{k:v if k.endswith('.pool') else v.detach().to('cpu',copy=True) for k,v in slots(session,snapshot=True)}}
     write_session_archive(data,path)
 
 def read_session(path,key,ids,verified,maximum,*,max_bytes):
@@ -167,7 +167,7 @@ def restore_session(session,data):
             if state.pos or state.capacity<pos:
                 raise ValueError('invalid saved attention position')
             for name,comp in state.compressors():
-                if comp.count or comp.tail or comp.bank.used or comp.bank.pages or comp.pool is not None:
+                if comp.count or comp.tail or comp.bank.used or comp.bank.pages:
                     raise ValueError('restore requires empty compressor')
                 pools[f'{layer}.{name}.pool']=comp
     # Validate every tensor and the position-derived logical shape before
