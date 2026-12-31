@@ -1,13 +1,14 @@
 """Decode/prefill consistency and actual-chain observation regressions."""
 import types
 import unittest
+from unittest.mock import patch
 
 import torch
 from torch import nn
 from torch.nn import functional as F
 
 from iq_model.state.mamba3_cpu import CPUConfig, CPUMamba3State, Mamba3CPU
-from iq_runtime.cache import IQSession
+from iq_runtime.cache import IQSession, AttentionCache, HYBRID_PREFILL_TOKENS
 from iq_runtime.model import (
     parallel_chunk,
     parallel_prefill,
@@ -101,6 +102,45 @@ class RotaryPartitionTests(unittest.TestCase):
 
 
 class DecodeObserverTests(unittest.TestCase):
+    @torch.inference_mode()
+    def test_hybrid_prefix_tiles_carry_state_across_layers(self):
+        # Actual rank-four Mamba, separate CSA and HCA, with real compiled
+        # Mamba subtiles and independent full-prefix model forward.
+        from diagnostics.numerical_parity.synthetic_24 import Model, DEVICE, DTYPE
+        model=Model(11,.65)
+        model.blocks=nn.ModuleList([model.blocks[i] for i in (0,3,7)])
+        ids=torch.randint(0,128,(259,),generator=torch.Generator().manual_seed(65)).tolist()
+        trace=[]
+        seen=[]
+        torch.compiler.reset()
+        session=IQSession(model,len(ids),DEVICE,DTYPE,parallel_prefill,CPUMamba3State,[4,8],
+            trace=lambda event,**kw:trace.append((event,kw)),
+            static_decode=True,compile_backend="eager",mamba_compile_backend="eager",
+            mamba_prefill_compile_backend="eager",ssd_chunk_fn=parallel_chunk,prefill_tile_tokens=8)
+        try:
+            with patch.object(AttentionCache,"prefill",side_effect=AssertionError("dense production prefix")):
+                actual=session.run(ids[:258],prefill_observer=lambda b,x,y:seen.append((b.i,x,y)))
+            starts=[(kw["pos"],kw["layer"],kw["tokens"]) for event,kw in trace if event=="layer.start"]
+            self.assertEqual(starts,[(pos,layer,min(HYBRID_PREFILL_TOKENS,258-pos))
+                                    for pos in (0,128,256) for layer in (1,4,8)])
+            self.assertEqual([i for i,_,_ in seen],[1,4,8])
+            for (_,_,previous),(_,following,_) in zip(seen,seen[1:]):
+                torch.testing.assert_close(previous,following,atol=0,rtol=0)
+            for t,logits in ((258,actual),(259,session.run([ids[-1]]))):
+                hidden,_=model(torch.tensor([ids[:t]]),torch.tensor([t-1]),torch.zeros(1,dtype=torch.long),torch.zeros(1))
+                expected=F.linear(hidden[:,-1],model.head).float().squeeze(0)
+                torch.testing.assert_close(logits,expected,atol=.05,rtol=.01)
+                self.assertEqual(logits.argmax().item(),expected.argmax().item())
+            session.check_storage()
+            self.assertEqual(session.pos,259)
+            csa=session.states[4].csa; hca=session.states[8].hca
+            assert csa is not None and hca is not None
+            self.assertEqual(csa.count,259//4)
+            self.assertEqual(hca.count,259//128)
+        finally:
+            session.close()
+            torch.compiler.reset()
+
     @torch.inference_mode()
     def test_actual_chain_observer_preserves_compiled_decode_and_cache(self):
         torch.manual_seed(17)

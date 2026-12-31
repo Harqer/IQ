@@ -8,7 +8,7 @@ from torch.utils.checkpoint import checkpoint as recompute
 from transformers import AutoTokenizer
 from huggingface_hub import hf_hub_download
 from .config import LAYERS, ATTENTION_MODES, CSA_LAYERS, ARCHITECTURE, SCHEMA
-from .cache import fp32_einsum, chronological_topk, fused_attention_values
+from .cache import fp32_einsum, chronological_topk, fused_attention_values, canonical_index_projection
 from iq_model.state.rotary_phase import phase_sincos, rotary_increment, rotary_phase_prefix
 from iq_model.norm import _two_product, _two_sum, rms_norm_fp32
 from iq_model.state.ssd_decay import (
@@ -334,7 +334,9 @@ class AttentionMixer(nn.Module):
         return torch.cat((x[...,:-r],torch.stack((a*co-b*si,b*co+a*si),-1).flatten(-2).to(x.dtype)),dim=-1)
     def overlap(self,x,kvproj,gateproj,bias,norm,dim,rate,*,boundary=False):
         b,t,_=x.shape; n=t//rate; x=x[:,:n*rate]
-        kv=compression_project(kvproj,x).reshape(b,n,rate,2*dim); gate=compression_project(gateproj,x).reshape(b,n,rate,2*dim)+bias.float()
+        def project(layer,value):
+            return canonical_index_projection(layer,value,fp32=True) if kvproj is getattr(self.core,"index_kv_proj",None) else compression_project(layer,value)
+        kv=project(kvproj,x).reshape(b,n,rate,2*dim); gate=project(gateproj,x).reshape(b,n,rate,2*dim)+bias.float()
         k0,k1=kv.split(dim,-1); g0,g1=gate.split(dim,-1)
         k=torch.cat((torch.cat((torch.zeros_like(k0[:,:1]),k0[:,:-1]),1),k1),2)
         g=torch.cat((torch.cat((torch.full_like(g0[:,:1],float('-inf')),g0[:,:-1]),1),g1),2)
@@ -349,14 +351,16 @@ class AttentionMixer(nn.Module):
         summary,prev_k,prev_g=self.overlap(x,kvproj,gateproj,bias,norm,dim,rate,boundary=True)
         summary=self.rope(summary,pos[::rate][:n])
         tail=x[:,n*rate:]
-        cache.seed(summary,compression_project(kvproj,tail) if tail.shape[1] else None,compression_project(gateproj,tail) if tail.shape[1] else None,prev_k,prev_g)
+        def project(layer):
+            return canonical_index_projection(layer,tail,fp32=True) if kvproj is getattr(self.core,"index_kv_proj",None) else compression_project(layer,tail)
+        cache.seed(summary,project(kvproj) if tail.shape[1] else None,project(gateproj) if tail.shape[1] else None,prev_k,prev_g)
         return summary
     def forward(self,x,query,target,retrieval,*,cache=None):
         c=self.core; z=c.config; b,t,_=x.shape; pos=torch.arange(t,device=x.device); batch=torch.arange(b,device=x.device)
         r=z.csa_compress_rate; h=z.hca_compress_rate
         if cache is not None and (self.training or b!=1 or cache.pos or t>cache.capacity):
             raise ValueError('invalid full-prefix cache seed')
-        qr=c.q_a_norm(c.q_a_proj(x)); q=c.q_b_proj(qr).reshape(b,t,z.num_attention_heads,z.head_dim)
+        qr=c.q_a_norm(canonical_index_projection(c.q_a_proj,x) if self.mode!="hca" else c.q_a_proj(x)); q=c.q_b_proj(qr).reshape(b,t,z.num_attention_heads,z.head_dim)
         if z.normalize_query_output:q=c.q_b_norm(q)
         q=self.rope(q,pos); local=self.rope(c.kv_norm(c.kv_proj(x)),pos)
         assert not z.direct_token_indexer and not z.normalize_candidate_nonrotary_only
@@ -367,8 +371,8 @@ class AttentionMixer(nn.Module):
             assert c.index_q_proj is not None and c.index_weight_proj is not None
             csa=self.overlap_memory(x,c.compressor_kv_proj,c.compressor_gate_proj,c.compressor_position_bias,c.compressor_kv_norm,z.head_dim,r,pos,cache.csa if cache is not None else None)
             ik=self.overlap_memory(x,c.index_kv_proj,c.index_gate_proj,c.index_position_bias,c.index_kv_norm,z.index_head_dim,r,pos,cache.index if cache is not None else None)
-            iq=self.rope(c.index_q_proj(qr).reshape(b,t,z.index_n_heads,z.index_head_dim),pos)
-            iw=c.index_weight_proj(x).float()*z.index_n_heads**-0.5
+            iq=self.rope(canonical_index_projection(c.index_q_proj,qr).reshape(b,t,z.index_n_heads,z.index_head_dim),pos)
+            iw=canonical_index_projection(c.index_weight_proj,x).float()*z.index_n_heads**-0.5
             kpos=torch.arange(ik.shape[1],device=x.device)
             def index(qx,wx,qp):
                 scores=F.relu(fp32_einsum('bqhd,bkd->bqhk',qx,ik))*z.index_head_dim**-0.5

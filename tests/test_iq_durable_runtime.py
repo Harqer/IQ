@@ -8,7 +8,7 @@ from typing import Any
 import zipfile
 from pathlib import Path
 import torch
-from iq_runtime.cache import AttentionCache, fixed_ssd_chunk
+from iq_runtime.cache import AttentionCache, fixed_ssd_chunk, INDEX_PROJECTION_ROWS
 from iq_runtime.persistence import evidence_archive
 from iq_runtime.profiling import TraceLoss, warm_decode_index
 from tests.iq_durable_fixture import mixer, ctx
@@ -44,12 +44,24 @@ class PermanentRuntimeTests(unittest.TestCase):
                         with torch.inference_mode(),torch.autocast('cpu',dtype=dtype,enabled=dtype!=torch.float32):
                             query=torch.tensor([length-1]);target=torch.zeros(1,dtype=torch.long);retrieval=torch.zeros(1)
                             expected,_=m(x[:,:length],query,target,retrieval)
-                            handles=[module.register_forward_hook(lambda _m,args,_out,i=i:calls.append((i,args[0].shape[1]))) for i,module in enumerate(modules)]
+                            handles=[module.register_forward_hook(lambda _m,args,_out,i=i:calls.append((i,args[0].clone()))) for i,module in enumerate(modules)]
                             try: actual=cache.prefill(m,x[:,:length])
                             finally:
                                 for handle in handles: handle.remove()
                             self.assertTrue(torch.equal(actual,expected))
-                            for i in range(len(modules)): self.assertEqual(sum(n for j,n in calls if j==i),length)
+                            for i in range(len(modules)):
+                                rows=torch.cat([piece for j,piece in calls if j==i],dim=1)
+                                if i==0:
+                                    self.assertEqual(rows.shape[1],length)
+                                    torch.testing.assert_close(rows,x[:,:length],atol=0,rtol=0)
+                                else:
+                                    # Canonical index geometry may append zero
+                                    # padding to the completed prefix and tail,
+                                    # never project a real token twice.
+                                    self.assertEqual(rows.shape[1]%INDEX_PROJECTION_ROWS,0)
+                                    mask=rows[0].ne(0).any(-1)
+                                    torch.testing.assert_close(rows[:,mask],x[:,:length],atol=0,rtol=0)
+                                    self.assertLess(rows.shape[1]-length,2*INDEX_PROJECTION_ROWS)
                             p=torch.arange(length)
                             for name,comp in cache.compressors():
                                 if name=='index': expected_pool=c._index_keys(x[0,:length],p).unsqueeze(0)

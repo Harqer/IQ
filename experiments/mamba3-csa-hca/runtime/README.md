@@ -151,21 +151,42 @@ state, rotary phase, compressor overlap/tail, and all learned parameters are
 unchanged. The page limit is derived from the admitted context and each
 compressor's rate, never from the number of currently resident pages.
 
-Decode reads the compressed KV and index rows directly from resident pages.
-CSA merges page candidates into a global chronological top-k (earlier rows
-win ties), retaining at most one page plus top-k vectors. HCA computes a
-single global softmax over local, selected CSA, HCA, and sink logits. Only
-scalar HCA logits/probabilities grow with live history; values are reduced
-one page at a time in FP32 with compensated accumulation. Probabilities are
-rounded to the activation dtype before weighted sums, as in training.
-Canonical 256-row contraction tiles ensure page-layout-independent replay;
-a short final page or alternative physical layout is reblocked one tile at
-a time. No history-sized vector staging or capacity-shaped decode graph
-remains. Tensor-only kernels are compiled separately from the host page
-scheduler, so short requests no longer need a maximum-context allocation
-bucket or a completed summary. The admission estimate includes page workspace and scalar
-softmax separately from the maximum persistent cache. Full-prefix prefill
-and its independent reference still require their original workspace.
+Prefill and decode read compressed KV and index rows directly from resident
+pages. CSA merges page candidates into a global chronological top-k (earlier
+rows win ties), retaining at most one page plus top-k vectors. HCA merges
+FP32 running maxima and exponential masses over local, selected CSA, HCA and
+sink logits. A second page traversal recomputes scores, rounds **normalized**
+probabilities to the activation dtype, and reduces values with compensated
+FP32 accumulation. Unlike a one-pass online numerator with early BF16
+rounding, this keeps IQ's training-time probability boundary. No
+history-sized scalar logits or KV vector workspace remains. Selection-sensitive
+indexer projections use canonical eight-row tiles (zero-padded only at tails)
+to avoid partition-dependent FP32 GEMM rounding reversing near-tied top-k
+membership. This adds bounded projection work without changing score equations
+or introducing an approximate tie threshold.
+
+Dense production prefill advances all 24 causal layers over 128-token prefix
+tiles. Mamba uses its existing smaller SSD subtiles and carries the complete
+recurrent state; CSA/HCA retain the local ring, completed compressed pages,
+and FP32 open-window projections across tile boundaries. Neither mixer is
+replaced by the other, and the alternating layer schedule is unchanged.
+Only the last token of the last tile is projected to vocabulary logits.
+The packed CPU-int8 path retains its established layer-major MLP geometry
+because input-dependent quantization scales may otherwise change.
+
+Canonical 256-row attention contractions ensure page-layout-independent
+replay. A short final page or alternative storage layout is reblocked one
+tile at a time. Compilation still applies to fixed-shape tensor kernels,
+not the host page scheduler. Memory admission distinguishes bounded
+production workspace from the independent full-prefix reference. The
+reference remains deliberately dense and may dominate qualification memory;
+this is not an end-to-end million-token certification. Full-prefix
+observations are diagnostic-only and are collected on the host when
+multiple tiles are used.
+
+Research references: [DeepSeek-V4 release inference kernels](https://huggingface.co/deepseek-ai/DeepSeek-V4-Flash/blob/main/inference/kernel.py),
+[DeepSeek-V4 production chunked prefill](https://nvidia.github.io/TensorRT-LLM/blogs/tech_blog/blog26_DeepSeek_V4_on_NVIDIA_Blackwell_Model_Specific_and_Agentic_Workload_Optimizations_in_TensorRT-LLM.html),
+and [Mamba-3 MIMO methodological deep dive](https://goombalab.github.io/blog/2026/mamba3-part2/).
 
 Snapshots copy live summary pages directly into chronological host storage
 (without assembling a dense accelerator tensor), with lossless dtype and

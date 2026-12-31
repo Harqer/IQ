@@ -1,7 +1,7 @@
 """Same-input production prefill and decode qualification without mutating a live session."""
 import copy
 import torch
-from .cache import dense_mamba_decode, dense_attention_decode, dense_mamba_prefill_features, dense_mamba_prefill_projection, prefill_mamba_block, residual_mlp, fixed_ssd_chunk
+from .cache import dense_mamba_decode, dense_attention_decode, dense_mamba_prefill_features, dense_mamba_prefill_projection, prefill_mamba_block, residual_mlp, fixed_ssd_chunk, HYBRID_PREFILL_TOKENS
 from .backend import eager_scope, precision_scope
 from iq_model.state.rotary_phase import phase_difference
 from iq_model.norm import rms_norm_fp32
@@ -342,8 +342,10 @@ def compare_mamba_prefill_modes(session,block,residual,observed,query,target,ret
             else:
                 state=session.state_type.create(residual.shape[0],block.mixer.config,device=device,kv_dtype=dtype)
                 tile,project,mlp=(session.mamba_prefill_tile,session.mamba_prefill_projection,session.mamba_prefill_mlp) if route=='compiled' else (dense_mamba_prefill_features,dense_mamba_prefill_projection,residual_mlp)
-                output=prefill_mamba_block(block,residual,state,session.mamba_prefill_features,tile,project,mlp,
-                                           session.prefill_tile_tokens,session.ssd_chunk_tokens,dtype)
+                outputs=[prefill_mamba_block(block,piece,state,session.mamba_prefill_features,tile,project,mlp,
+                           session.prefill_tile_tokens,session.ssd_chunk_tokens,dtype)
+                         for piece in residual.split(HYBRID_PREFILL_TOKENS,dim=1)]
+                output=outputs[0] if len(outputs)==1 else torch.cat(outputs,1)
             return output.cpu()
     results={}
     for deferred,mode in ((True,'fused'),(False,'strict')):

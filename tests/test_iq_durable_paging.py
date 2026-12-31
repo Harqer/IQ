@@ -8,7 +8,7 @@ from unittest.mock import patch
 
 import torch
 
-from iq_runtime.cache import AttentionCache, CompressorCache, PagedAttentionKernels, IQSession, SummaryPages, attention_page_workspace_budget, cache_budget, paged_csa_selection, paged_attention_values, fused_attention_values
+from iq_runtime.cache import AttentionCache, CompressorCache, PagedAttentionKernels, IQSession, SummaryPages, attention_page_workspace_budget, cache_budget, paged_csa_selection, paged_attention_values, fused_attention_values, merge_softmax_normalizer, rounded_attention_weights, page_attention_scores, canonical_index_projection
 from iq_runtime.model import AttentionMixer, original_attention_forward
 from iq_runtime.persistence import read_session, restore_session, save_session, slots
 from iq_runtime.qualification import _clone_cache
@@ -153,8 +153,13 @@ class SummaryPageTests(unittest.TestCase):
             hm=(torch.arange(n)<(p[:,None]+1)//128)[None,:,None,:]
             sinks=torch.linspace(-10,10,heads)
             scale=dim**-.5
-            with patch.object(SummaryPages,"values",side_effect=AssertionError("dense history read")):
-                actual=paged_attention_values(q,local,selected,hca,p,lm,cm,sinks,scale)
+            score_lengths=[]
+            def score_fn(q,page,scale):
+                score_lengths.append(page.shape[1])
+                return page_attention_scores(q,page,scale)
+            with patch.object(SummaryPages,"values",side_effect=AssertionError("dense history read")), patch("iq_runtime.cache.torch.cat",side_effect=AssertionError("history scalar concatenation")):
+                actual=paged_attention_values(q,local,selected,hca,p,lm,cm,sinks,scale,score_fn=score_fn)
+            self.assertEqual(score_lengths,[13]+[256]*6)
             dense=fused_attention_values(q,local,selected,history,lm,cm,hm,sinks,scale)
             # Separate real-valued oracle; round probabilities at the same
             # explicit boundary as the training contract, then sum in FP64.
@@ -170,6 +175,72 @@ class SummaryPageTests(unittest.TestCase):
             for ref in (dense,oracle):
                 torch.testing.assert_close(actual,ref,atol=.005 if dtype==torch.bfloat16 else 2e-6,rtol=.02 if dtype==torch.bfloat16 else 2e-5)
             torch.testing.assert_close(actual[:,0],torch.zeros_like(actual[:,0]),atol=0,rtol=0)
+
+    @torch.inference_mode()
+    def test_online_normalizer_extreme_logits_and_rounding_boundary(self):
+        # Include a maximum that increases late, an all-masked tile, and
+        # finite sink-only queries. Check against independent double softmax.
+        scores=torch.tensor([[-1000.,-torch.inf,-1001.,1000.,999.,-torch.inf],
+                             [-torch.inf,-torch.inf,-torch.inf,-torch.inf,-torch.inf,-torch.inf],
+                             [-2.5,-2.7,-2.1,-3.,-8.,.125]])
+        sink=torch.tensor([[-900.],[2.],[-.25]])
+        maximum=sink; total=torch.ones_like(sink); correction=torch.zeros_like(sink)
+        for tile in scores.split(2,-1):
+            maximum,total,correction=merge_softmax_normalizer(maximum,total,correction,tile)
+        dense=torch.cat((scores,sink),-1).double()
+        ref_max=dense.amax(-1,keepdim=True)
+        ref_mass=(dense-ref_max).exp().sum(-1,keepdim=True)
+        torch.testing.assert_close(maximum.double(),ref_max,atol=0,rtol=0)
+        torch.testing.assert_close(total.double(),ref_mass,atol=0,rtol=2e-7)
+        actual=rounded_attention_weights(scores,maximum,total.reciprocal(),torch.bfloat16)
+        oracle=dense.softmax(-1)[...,:-1].bfloat16()
+        torch.testing.assert_close(actual,oracle,atol=0,rtol=0)
+        # Normalized probability rounding is not interchangeable with
+        # rounding unnormalized exponentials then dividing by the mass.
+        early=((scores-maximum).exp().bfloat16().float()/total)
+        self.assertFalse(torch.equal(actual.float(),early))
+        self.assertTrue(bool(torch.isfinite(actual).all()))
+
+    @torch.inference_mode()
+    def test_index_projection_is_partition_invariant(self):
+        torch.manual_seed(127)
+        projection=torch.nn.Linear(64,32,bias=False)
+        x=torch.randn(1,67,64)
+        full=canonical_index_projection(projection,x,fp32=True)
+        for size in (1,3,7,8,19,64):
+            streamed=torch.cat([canonical_index_projection(projection,piece,fp32=True)
+                                for piece in x.split(size,dim=1)],dim=1)
+            torch.testing.assert_close(streamed,full,atol=0,rtol=0)
+        expected=(x.double()@projection.weight.double().T).float()
+        torch.testing.assert_close(full,expected,atol=2e-6,rtol=2e-5)
+
+    @torch.inference_mode()
+    def test_streamed_attention_prefix_preserves_causal_compressor_state(self):
+        torch.manual_seed(53)
+        for mode in ("csa","hca","fused"):
+            for dtype in (torch.float32,torch.bfloat16):
+                m=mixer(2,mode)
+                x=torch.randn(1,267,8)*.1
+                dense=AttentionCache(m,267,torch.device("cpu"),dtype)
+                stream=AttentionCache(m,267,torch.device("cpu"),dtype,page_rows=3)
+                with torch.autocast("cpu",dtype=dtype,enabled=dtype!=torch.float32):
+                    expected=dense.prefill(m,x[:,:266])
+                    outputs=[]
+                    with patch.object(SummaryPages,"values",side_effect=AssertionError("dense history read")), patch.object(AttentionCache,"prefill",side_effect=AssertionError("dense prefix")):
+                        # Deliberately break compression and sliding-window
+                        # boundaries. Neither future group nor tail is visible early.
+                        for piece in x[:,:266].split(19,dim=1):
+                            outputs.append(stream.prefill_chunk(m,piece))
+                            stream.check_storage()
+                    atol=.005 if dtype==torch.bfloat16 else 2e-6
+                    rtol=.02 if dtype==torch.bfloat16 else 2e-5
+                    torch.testing.assert_close(torch.cat(outputs,1),expected,atol=atol,rtol=rtol)
+                    for name,comp in stream.compressors():
+                        ref=getattr(dense,name)
+                        self.assertEqual((comp.count,comp.tail),(ref.count,ref.tail))
+                        torch.testing.assert_close(comp.values(),ref.values(),atol=atol,rtol=rtol)
+                    torch.testing.assert_close(stream.decode(m,x[:,266:]),dense.decode(m,x[:,266:]),atol=atol,rtol=rtol)
+                    stream.check_storage()
 
     @torch.inference_mode()
     def test_million_token_resident_page_scan(self):
@@ -316,13 +387,13 @@ class SummaryPageTests(unittest.TestCase):
             initial=session.bytes()
             self.assertEqual(session.allocated_bytes,cache_budget(model,4096,torch.float32,{4,8}))
             # A CSA layer's transient workspace is independent of admission
-            # capacity after top-k saturation; HCA grows only by scalar
-            # logits/probabilities (not head_dim-wide history vectors).
+            # capacity after top-k saturation; the two-pass HCA normalizer
+            # removes even history-sized scalar logits.
             self.assertEqual(attention_page_workspace_budget(model,4096,torch.float32,{4}),
                              attention_page_workspace_budget(model,1_000_000,torch.float32,{4}))
-            self.assertEqual(attention_page_workspace_budget(model,1_000_000,torch.float32,{8})-
-                             attention_page_workspace_budget(model,4096,torch.float32,{8}),
-                             16*2*(1_000_000//128-4096//128))
+            for query_tokens in (1,128):
+                self.assertEqual(attention_page_workspace_budget(model,1_000_000,torch.float32,{8},query_tokens),
+                                 attention_page_workspace_budget(model,4096,torch.float32,{8},query_tokens))
             self.assertGreater(attention_page_workspace_budget(model,4096,torch.float32,{4,8}),0)
             self.assertLess(initial,session.allocated_bytes)
             session.run([1,2,3,4,5,6,7])

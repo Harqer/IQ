@@ -41,20 +41,34 @@ if SETTINGS.mode=='inference' and TARGET!='cpu_int8':
         # Analytic *estimate*, not a compiler workspace bound. Resident weights already reflected in free bytes.
         weights=sum(t.numel()*t.element_size() for t in list(model.parameters())+list(model.buffers()))
         cache=cache_budget(model,capacity,dtype,attention_layers)
-        # Full-prefix reference indexer scores can dominate peak memory. Include score and weighted buffers,
-        # selected values, residual/MLP, SSD chunks, and an explicit reserve for compiler/runtime workspace.
-        work=0
-        page_workspace=attention_page_workspace_budget(model,capacity,dtype,attention_layers)
+        # Production uses bounded hybrid tiles. Keep the original independent
+        # full-prefix qualification reference admitted separately: its dense
+        # indexer and residual/MLP buffers still grow with context.
+        reference_work=0
+        production_work=0
+        prefix_tile=min(HYBRID_PREFILL_TOKENS,capacity)
+        page_workspace=attention_page_workspace_budget(model,capacity,dtype,attention_layers,query_tokens=prefix_tile)
+        decode_workspace=attention_page_workspace_budget(model,capacity,dtype,attention_layers)
         for b in model.blocks:
             if b.i in attention_layers:
                 z=b.mixer.core.config; k=capacity//z.csa_compress_rate if b.mixer.mode!='hca' else 0; h=capacity//z.hca_compress_rate if b.mixer.mode!='csa' else 0; q=min(128,capacity)
-                work=max(work,4*(4*q*z.index_n_heads*k+4*q*z.num_attention_heads*(k+h+z.sliding_window)+2*q*min(k,z.index_topk)*z.head_dim+(min(capacity,z.sliding_window+q)+h+2*(z.sliding_window+min(k,z.index_topk)+h))*z.head_dim+q*z.num_attention_heads*z.head_dim+12*capacity*z.hidden_size))
+                reference_work=max(reference_work,4*(4*q*z.index_n_heads*k+4*q*z.num_attention_heads*(k+h+z.sliding_window)+2*q*min(k,z.index_topk)*z.head_dim+(min(capacity,z.sliding_window+q)+h+2*(z.sliding_window+min(k,z.index_topk)+h))*z.head_dim+q*z.num_attention_heads*z.head_dim+12*capacity*z.hidden_size))
+                production_work=max(production_work,4*12*prefix_tile*z.hidden_size)
             else:
                 c=b.mixer.config; tile=min(capacity,policy["prefill_tile_tokens"]); scan=min(tile,policy["ssd_chunk_tokens"])
-                # Bound projected q/k, rotary, MIMO intermediates, and tile outputs in addition to the old SSD estimate.
-                work=max(work,4*(24*min(16,c.nheads)*scan*c.headdim*c.d_state+8*c.nheads*c.headdim*c.d_state+8*c.nheads*scan*c.mimo_rank*c.d_state+8*c.nheads*(scan*c.mimo_rank)**2+8*c.nheads*scan*c.mimo_rank*(c.d_state+c.headdim)+12*capacity*c.d_model+tile*c.nheads*c.mimo_rank*(8*c.d_state+8*c.headdim)))
-            work=max(work,4*capacity*(b.mlp_fc1_weight.shape[0]+b.mlp_fc2_weight.shape[0])*3)
-        return {'resident_weight_logical_bytes':weights,'maximum_persistent_cache_bytes':cache,'persistent_cache_bytes':cache,'estimated_workspace_bytes':work+page_workspace,'paged_attention_decode_workspace_bytes':page_workspace,'reserve_bytes':MEMORY_RESERVE_BYTES,'additional_bytes':cache+work+page_workspace+MEMORY_RESERVE_BYTES}
+                ssd=4*(24*min(16,c.nheads)*scan*c.headdim*c.d_state+8*c.nheads*c.headdim*c.d_state+8*c.nheads*scan*c.mimo_rank*c.d_state+8*c.nheads*(scan*c.mimo_rank)**2+8*c.nheads*scan*c.mimo_rank*(c.d_state+c.headdim)+tile*c.nheads*c.mimo_rank*(8*c.d_state+8*c.headdim))
+                reference_work=max(reference_work,ssd+4*12*capacity*c.d_model)
+                production_work=max(production_work,ssd+4*12*prefix_tile*c.d_model)
+            mlp_width=b.mlp_fc1_weight.shape[0]+b.mlp_fc2_weight.shape[0]
+            reference_work=max(reference_work,4*capacity*mlp_width*3)
+            production_work=max(production_work,4*prefix_tile*mlp_width*3)
+        production_work+=page_workspace
+        work=max(reference_work,production_work)
+        return {'resident_weight_logical_bytes':weights,'maximum_persistent_cache_bytes':cache,'persistent_cache_bytes':cache,
+                'estimated_workspace_bytes':work,'production_prefill_workspace_bytes':production_work,
+                'full_prefix_reference_workspace_bytes':reference_work,'paged_attention_decode_workspace_bytes':decode_workspace,
+                'reserve_bytes':MEMORY_RESERVE_BYTES,'additional_bytes':cache+work+MEMORY_RESERVE_BYTES}
+
 
     @torch.inference_mode()
     def reference_logits(tokens, original=False):
@@ -175,11 +189,11 @@ if SETTINGS.mode=='inference' and TARGET!='cpu_int8':
         from iq_model.state.mamba3_cpu import trapezoid_state_sum, project_mamba_inputs
         from iq_model.norm import _two_sum, _two_product
         from iq_model.state.rotary_phase import _center_reduced, phase_center, phase_advance, rotary_increment, phase_sincos, phase_difference
-        funcs=[project_mamba_inputs,_center_reduced,phase_center,phase_advance,rotary_increment,phase_sincos,phase_difference,verify_ssd_state_arithmetic,affine_decay_apply,affine_decay_normalize,affine_decay_factors,affine_decay_from_log,apply_decay_factors,canonical_softplus,heavy_tail_activation,trapezoid_coefficients,compression_project,compression_pool,compressor_output_dtype,affine_tree_factors,compose_state_affine,affine_lane_prefix,affine_bank_prefix,affine_state_prefix,trapezoid_state_sum,_two_sum,_two_product,rotary_phase_prefix,chronological_topk,chronological_ring_positions,rms_norm_fp32,store_recurrent_state,dense_mamba_decode,dense_mamba_decode_features,dense_mamba_decode_output,dense_mamba_prefill_features,dense_mamba_prefill_projection,prefill_mamba_block,dense_attention_decode,stop_token_ids,verified_trajectory,residual_mlp,prefill_recurrent,select_token,native_token_statistics,fixed_ssd_chunk,parallel_chunk,parallel_prefill,parallel_prefill_features,project_mamba_features,mimo_rank_contract,recurrent_step,fp32_einsum,fused_attention_values,compile_inference_graph,CompressorCache.seed,AttentionCache.prefill,stable_topk,CompressorCache.__init__,CompressorCache.append,AttentionCache.__init__,AttentionCache.forward,IQSession.__init__,IQSession.run,AttentionCache.static_decode,AttentionCache.decode,CompressorCache.static_append,memory_admission,reference_logits,original_attention_forward,check_close,qualify_live_prefill,reference_with_block_inputs,qualify_decode_blocks,qualify_decode_block,type(model).forward,type(model.blocks[0]).forward]
+        funcs=[project_mamba_inputs,_center_reduced,phase_center,phase_advance,rotary_increment,phase_sincos,phase_difference,verify_ssd_state_arithmetic,affine_decay_apply,affine_decay_normalize,affine_decay_factors,affine_decay_from_log,apply_decay_factors,canonical_softplus,heavy_tail_activation,trapezoid_coefficients,compression_project,compression_pool,compressor_output_dtype,affine_tree_factors,compose_state_affine,affine_lane_prefix,affine_bank_prefix,affine_state_prefix,trapezoid_state_sum,_two_sum,_two_product,rotary_phase_prefix,chronological_topk,chronological_ring_positions,rms_norm_fp32,store_recurrent_state,dense_mamba_decode,dense_mamba_decode_features,dense_mamba_decode_output,dense_mamba_prefill_features,dense_mamba_prefill_projection,prefill_mamba_block,dense_attention_decode,stop_token_ids,verified_trajectory,residual_mlp,prefill_recurrent,select_token,native_token_statistics,fixed_ssd_chunk,parallel_chunk,parallel_prefill,parallel_prefill_features,project_mamba_features,mimo_rank_contract,recurrent_step,fp32_einsum,fused_attention_values,compile_inference_graph,CompressorCache.seed,AttentionCache.prefill,AttentionCache.prefill_chunk,stable_topk,CompressorCache.__init__,CompressorCache.append,AttentionCache.__init__,AttentionCache.forward,IQSession.__init__,IQSession.run,IQSession._run_tile,AttentionCache.static_decode,AttentionCache.decode,CompressorCache.static_append,memory_admission,reference_logits,original_attention_forward,check_close,qualify_live_prefill,reference_with_block_inputs,qualify_decode_blocks,qualify_decode_block,type(model).forward,type(model.blocks[0]).forward]
         funcs.extend((SummaryPages.__init__,SummaryPages.resident_rows,SummaryPages.reserve,
                       SummaryPages.write,SummaryPages.values,SummaryPages.live_pages,SummaryPages.attention_pages,SummaryPages.bytes,
                       SummaryPages.expected_bytes,CompressorCache.values,CompressorCache.commit_static,AttentionCache.static_features,AttentionCache.select_csa,
-                      PagedAttentionKernels.__init__,paged_csa_selection,paged_attention_values,page_index_scores,
+                      PagedAttentionKernels.__init__,paged_csa_selection,paged_attention_values,merge_softmax_normalizer,rounded_attention_weights,hca_page_scores,canonical_index_projection,page_index_scores,
                       page_attention_scores,page_attention_sum,attention_output,attention_input_norm,
                       AttentionCache.check_storage,IQSession.check_storage,attention_page_workspace_budget))
         funcs.extend(f for b in model.blocks if b.i in LAYERS for f in (type(b.mixer).forward,type(b.mixer).rope,type(b.mixer).overlap,type(b.mixer).overlap_memory))
