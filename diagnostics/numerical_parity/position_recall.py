@@ -1,4 +1,4 @@
-"""CPU paired next-token recall diagnostic. No training or publication.
+"""TPU-preferred, CPU-compatible paired next-token recall diagnostic. No training or publication.
 
 From repo root: python -m diagnostics.numerical_parity.position_recall
 Requires read access to the IQ bucket and pinned foundation/tokenizer.
@@ -17,6 +17,13 @@ from huggingface_hub import HfApi, hf_hub_download
 from huggingface_hub.constants import HF_TOKEN_PATH
 
 from iq_model.state.mamba3_cpu import Mamba3CPU
+from iq_runtime.backend import (
+    eager_scope,
+    hardware_signals,
+    initialize,
+    precision_probe,
+    precision_scope,
+)
 from iq_runtime.checkpoint import BucketReader
 from iq_runtime.config import BUCKET, LAYERS, trained_context
 from iq_runtime.model import build_model, path_sha
@@ -25,6 +32,15 @@ from iq_runtime.reference_stream import replay
 POSITIONS = ("early", "middle", "late")
 CPU = torch.device("cpu")
 DTYPE = torch.bfloat16
+
+
+def recall_device():
+    tpu, _ = hardware_signals()
+    if not tpu:
+        return CPU
+    acc = initialize("tpu")
+    precision_probe(acc.device, backend=None, compute_dtype=DTYPE)
+    return acc.device
 
 
 def cases(tok, length, trials):
@@ -91,7 +107,7 @@ def restore_foundation(model, weights, layers):
             {k[len(prefix) :]: v for k, v in weights.items() if k.startswith(prefix)},
             strict=True,
         )
-        block.mixer = mixer.eval().requires_grad_(False)
+        block.mixer = mixer.eval().requires_grad_(False).to(model.embedding.device)
     if not all(isinstance(b.mixer, Mamba3CPU) for b in model.blocks):
         raise RuntimeError("Baseline contains a non-Mamba mixer")
 
@@ -100,9 +116,16 @@ def restore_foundation(model, weights, layers):
 def predict(model, layers, ids):
     # Match the reference precision: FP32 attention parameters under BF16
     # autocast, with the SSD and sensitive reductions explicitly in FP32.
-    with torch.autocast("cpu", dtype=DTYPE):
+    device = model.embedding.device
+    with (
+        eager_scope(device),
+        precision_scope(device),
+        torch.autocast(device.type, dtype=DTYPE),
+    ):
         logits, _, _ = replay(model, ids, DTYPE, layers)
-    return int(logits.argmax())
+    if logits.device != device:
+        raise RuntimeError("Recall logits on unexpected device")
+    return int(logits.float().cpu().argmax())
 
 
 def compare(model, tok, weights, length, trials):
@@ -111,6 +134,9 @@ def compare(model, tok, weights, length, trials):
     for label, layers in (("IQ", LAYERS), ("Mamba", ())):
         if not layers:
             restore_foundation(model, weights, LAYERS)
+        device = model.embedding.device
+        if any(t.device != device for t in (*model.parameters(), *model.buffers())):
+            raise RuntimeError(f"{label} has mixed device placement")
         counts = dict.fromkeys(POSITIONS, 0)
         for trial, pos, offset, ids, answer in rows:
             chosen = predict(model, layers, ids)
@@ -159,6 +185,8 @@ def main():
         manifest["training_sha256"],
         flush=True,
     )
+    device = recall_device()
+    print("Recall runtime:", device, flush=True)
     with tempfile.TemporaryDirectory() as tmp:
         path = Path(tmp) / "checkpoint.pt"
         api.download_bucket_files(
@@ -173,9 +201,9 @@ def main():
             state["config"] = state["configuration"]
         model, tok, cfg, artifacts = build_model(
             state,
-            CPU,
+            device,
             DTYPE,
-            target="cpu",
+            target=device.type,
             token=token,
             artifact_path=Path(tmp) / "artifacts.json",
             mode="inference",
