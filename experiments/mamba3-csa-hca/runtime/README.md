@@ -179,10 +179,35 @@ replay. A short final page or alternative storage layout is reblocked one
 tile at a time. Compilation still applies to fixed-shape tensor kernels,
 not the host page scheduler. Memory admission distinguishes bounded
 production workspace from the independent full-prefix reference. The
-reference remains deliberately dense and may dominate qualification memory;
-this is not an end-to-end million-token certification. Full-prefix
-observations are diagnostic-only and are collected on the host when
-multiple tiles are used.
+requested-window test uses a separate replay when the synthetic prefix exceeds
+512 tokens. It first requires the same checkpoint to pass a 259-token
+dense-versus-streamed logit and top-1 comparison. Then it replays from
+position zero for prefill and both decode checks, with fresh state each
+time. No live cache is used to construct expected outputs. It retains the
+last token at each block for the same-input comparisons.
+
+The reference uses the original 8-token MIMO SSD and normalization math,
+not a new recurrence. Aligned 128-token tiles carry the last raw CSA group
+for overlap. Stable merges select globally before chronological contraction.
+HCA uses the dense reduction up to 256 summaries, then separate passes for
+the global maximum, denominator and rounded value contraction, counting the
+zero-value sink once. The memory estimate includes independent history and
+decode clones. It is not an allocator or accelerator guarantee. Both
+actual-prompt oracles remain dense, and full history scans still cost time.
+A large synthetic capacity test is not proof of million-token generation.
+Full-prefix observations are diagnostic-only and are collected on the host
+when multiple tiles are used.
+
+Prompt IDs follow the raw training text convention without automatic special
+tokens. Training appends EOS after a completed document; a prompt is open.
+The checkpoint tokenizer revision, vocabulary checks and generation stop
+IDs still apply. No tokenizer is retrained or substituted.
+
+CPU-only checks from the checkout root (no model download or paid calls):
+
+```sh
+OMP_NUM_THREADS=2 python -m pytest -q tests/test_iq_reference_stream.py tests/test_iq_inference_context.py tests/test_iq_readiness.py
+```
 
 Research references: [DeepSeek-V4 release inference kernels](https://huggingface.co/deepseek-ai/DeepSeek-V4-Flash/blob/main/inference/kernel.py),
 [DeepSeek-V4 production chunked prefill](https://nvidia.github.io/TensorRT-LLM/blogs/tech_blog/blog26_DeepSeek_V4_on_NVIDIA_Blackwell_Model_Specific_and_Agentic_Workload_Optimizations_in_TensorRT-LLM.html),

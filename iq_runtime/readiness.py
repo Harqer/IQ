@@ -5,6 +5,8 @@ import json
 import re
 from typing import Any
 
+from iq_runtime.prompt import prompt_ids
+
 
 @dataclass(frozen=True)
 class Case:
@@ -50,7 +52,7 @@ def generate_case(ns: dict[str, Any], case: Case, max_new_tokens: int) -> dict[s
     graph functions, allocation geometry and numeric policy are reused.
     """
     tokenizer = ns["tokenizer"]
-    ids = list(tokenizer.encode(case.prompt, add_special_tokens=True))
+    ids = prompt_ids(tokenizer, case.prompt, ns["model"].vocab_size)
     if not ids or max_new_tokens <= 0 or len(ids) + max_new_tokens > ns["MAX_CONTEXT"]:
         raise ValueError("readiness request outside qualified context")
     session = ns["make_session"](len(ids) + max_new_tokens)

@@ -53,6 +53,7 @@ class ReadinessTests(unittest.TestCase):
                 raise AssertionError("bad parity")
         ns = {
             "MAX_CONTEXT": 8,
+            "model": SimpleNamespace(vocab_size=128),
             "tokenizer": SimpleNamespace(
                 encode=lambda *_a, **_k: [7, 8],
                 decode=lambda *_a, **_k: " Paris",

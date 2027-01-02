@@ -48,7 +48,10 @@ class RotaryPrecisionTests(unittest.TestCase):
         ih = torch.tensor([.03125, -.03125, 0., .125])
         il = torch.tensor([2.**-30, -2.**-30, 2.**-35, -2.**-29])
         count = 1_000_000
-        compiled = torch.jit.script(_repeat_phase)
+        # Newer PyTorch builds omit TorchScript. Execute the identical
+        # million sequential updates eagerly there, never skip or shorten.
+        script = getattr(torch.jit, "script", None)
+        compiled = script(_repeat_phase) if script else _repeat_phase
         a, b = compiled(h, l, ih, il, count)
         expected = torch.remainder(h.double() + count * (ih.double() + il.double()) + 1, 2) - 1
         torch.testing.assert_close(a.double() + b.double(), expected, atol=0, rtol=0)

@@ -24,7 +24,8 @@ elif TARGET=='cpu_int8':
     with stage('quantized_cpu_inference'), torch.inference_mode():
         from iq_runtime.quantized_cpu import smoke_mamba
         event('cpu.recurrent_smoke',**smoke_mamba(model,parallel_prefill,CPUMamba3State,LAYERS))
-        tokens=tokenizer.encode(PROMPT,add_special_tokens=True)
+        from iq_runtime.prompt import prompt_ids
+        tokens=prompt_ids(tokenizer,PROMPT,model.vocab_size)
         cap=len(tokens)+MAX_NEW_TOKENS
         from iq_runtime.config import resolve_inference_context
         cpu_trained_context=trained_context(manifest['step'])

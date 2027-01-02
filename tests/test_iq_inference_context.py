@@ -62,7 +62,7 @@ class ContextWindowTests(unittest.TestCase):
                                    hca_compress_rate=128, csa_compress_rate=4)]
         blocks = [SimpleNamespace(i=i, mixer=SimpleNamespace(core=SimpleNamespace(config=c)))
                   for i, c in enumerate(configs, 1)]
-        model = SimpleNamespace(blocks=blocks, training=False)
+        model = SimpleNamespace(blocks=blocks, training=False, vocab_size=128256)
         events = []
         ns = dict(trained_context=trained_context, manifest={"step": 16},
                   model=model, LAYERS=(1, 2), tokenizer=SimpleNamespace(encode=lambda *a, **k: [5]*20),

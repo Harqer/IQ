@@ -1,6 +1,7 @@
 begin_cell("validation")
 if SETTINGS.mode=='inference' and TARGET!='cpu_int8':
     import gc, statistics, dataclasses, marshal, inspect
+    from iq_runtime.reference_stream import ReferenceAttention, replay, TILE
     PARITY_RECORD=None
     # Invalidate disk and memory evidence before any new attempt, including failures before validation.
     for stale in ('parity.json','result.json','benchmark.json','layer-trace.jsonl'):
@@ -8,11 +9,12 @@ if SETTINGS.mode=='inference' and TARGET!='cpu_int8':
     status('validating')
     with stage('inference_input_validation'):
         from iq_runtime.config import resolve_inference_context
+        from iq_runtime.prompt import prompt_ids
         TRAINED_CONTEXT=trained_context(manifest['step'])
         attention_configs=[b.mixer.core.config for b in model.blocks if b.i in LAYERS]
         POSITIONAL_LIMIT=min(z.max_position_embeddings for z in attention_configs)
         boundary=max(max(z.sliding_window,z.hca_compress_rate,z.csa_compress_rate)+2 for z in attention_configs)
-        ids=tokenizer.encode(PROMPT,add_special_tokens=True)
+        ids=prompt_ids(tokenizer,PROMPT,model.vocab_size)
         MAX_CONTEXT=resolve_inference_context(
             trained_tokens=TRAINED_CONTEXT,positional_limit=POSITIONAL_LIMIT,
             prompt_tokens=len(ids),new_tokens=MAX_NEW_TOKENS,
@@ -27,17 +29,17 @@ if SETTINGS.mode=='inference' and TARGET!='cpu_int8':
         policy=SETTINGS.inference_policy(TARGET)
         event('inference.policy',**policy)
 
-    def make_session(capacity,trace=None):
+    def make_session(capacity,trace=None,*,stream_context=False):
         # Page kernels have capacity-independent geometry. Admit the actual
         # session length, not the full context qualification bucket.
         static_attention=TARGET=='tpu' or policy['compile_backend'] is not None
-        estimate=memory_admission(model,capacity,dtype,LAYERS)
+        estimate=memory_admission(model,capacity,dtype,LAYERS,stream_context=stream_context)
         free,total=acc.info()
         if estimate['additional_bytes']>free: raise MemoryError(f'Admission refused: {estimate}, free={free}')
         event('memory.admission',**estimate,free_bytes=free,total_bytes=total)
         return IQSession(model,capacity,device,dtype,parallel_prefill,CPUMamba3State,LAYERS,trace=trace,static_decode=static_attention,ssd_chunk_fn=parallel_chunk,**policy)
 
-    def memory_admission(model,capacity,dtype,attention_layers):
+    def memory_admission(model,capacity,dtype,attention_layers,*,stream_context=False):
         # Analytic *estimate*, not a compiler workspace bound. Resident weights already reflected in free bytes.
         weights=sum(t.numel()*t.element_size() for t in list(model.parameters())+list(model.buffers()))
         cache=cache_budget(model,capacity,dtype,attention_layers)
@@ -63,12 +65,34 @@ if SETTINGS.mode=='inference' and TARGET!='cpu_int8':
             reference_work=max(reference_work,4*capacity*mlp_width*3)
             production_work=max(production_work,4*prefix_tile*mlp_width*3)
         production_work+=page_workspace
+        if stream_context:
+            # Replay holds its own compressed history. Same-input decode uses
+            # two independent clones of one layer (never the live cache).
+            # The dense comparison is separately admitted at its real size.
+            reference_work=2*cache+production_work+stream_workspace(model,attention_layers)
         work=max(reference_work,production_work)
         return {'resident_weight_logical_bytes':weights,'maximum_persistent_cache_bytes':cache,'persistent_cache_bytes':cache,
                 'estimated_workspace_bytes':work,'production_prefill_workspace_bytes':production_work,
                 'full_prefix_reference_workspace_bytes':reference_work,'paged_attention_decode_workspace_bytes':decode_workspace,
                 'reserve_bytes':MEMORY_RESERVE_BYTES,'additional_bytes':cache+work+MEMORY_RESERVE_BYTES}
 
+
+    def stream_workspace(model,attention_layers):
+        extra=0
+        for block in model.blocks:
+            if block.i in attention_layers:
+                z=block.mixer.core.config
+                # FP32 gathered winners, indices, stable merge and score tiles.
+                width=256
+                extra=max(extra,4*TILE*(6*z.index_topk*z.head_dim
+                    +12*(z.index_topk+TILE)+4*TILE*z.index_n_heads
+                    +8*z.num_attention_heads*(z.sliding_window+TILE+z.index_topk+width)))
+        return extra+8*len(model.blocks)*model.hidden_size+4*sum(
+            TILE*block.mixer.core.config.hidden_size for block in model.blocks if block.i in attention_layers)
+
+    def context_reference(prefix):
+        with eager_scope(device,policy['deferred_fusion']), precision_scope(device), torch.autocast(device_type=device.type,dtype=dtype):
+            return replay(model,prefix,dtype,LAYERS)
 
     @torch.inference_mode()
     def reference_logits(tokens, original=False):
@@ -190,6 +214,8 @@ if SETTINGS.mode=='inference' and TARGET!='cpu_int8':
         from iq_model.norm import _two_sum, _two_product
         from iq_model.state.rotary_phase import _center_reduced, phase_center, phase_advance, rotary_increment, phase_sincos, phase_difference
         funcs=[project_mamba_inputs,_center_reduced,phase_center,phase_advance,rotary_increment,phase_sincos,phase_difference,verify_ssd_state_arithmetic,affine_decay_apply,affine_decay_normalize,affine_decay_factors,affine_decay_from_log,apply_decay_factors,canonical_softplus,heavy_tail_activation,trapezoid_coefficients,compression_project,compression_pool,compressor_output_dtype,affine_tree_factors,compose_state_affine,affine_lane_prefix,affine_bank_prefix,affine_state_prefix,trapezoid_state_sum,_two_sum,_two_product,rotary_phase_prefix,chronological_topk,chronological_ring_positions,rms_norm_fp32,store_recurrent_state,dense_mamba_decode,dense_mamba_decode_features,dense_mamba_decode_output,dense_mamba_prefill_features,dense_mamba_prefill_projection,prefill_mamba_block,dense_attention_decode,stop_token_ids,verified_trajectory,residual_mlp,prefill_recurrent,select_token,native_token_statistics,fixed_ssd_chunk,parallel_chunk,parallel_prefill,parallel_prefill_features,project_mamba_features,mimo_rank_contract,recurrent_step,fp32_einsum,fused_attention_values,compile_inference_graph,CompressorCache.seed,AttentionCache.prefill,AttentionCache.prefill_chunk,stable_topk,CompressorCache.__init__,CompressorCache.append,AttentionCache.__init__,AttentionCache.forward,IQSession.__init__,IQSession.run,IQSession._run_tile,AttentionCache.static_decode,AttentionCache.decode,CompressorCache.static_append,memory_admission,reference_logits,original_attention_forward,check_close,qualify_live_prefill,reference_with_block_inputs,qualify_decode_blocks,qualify_decode_block,type(model).forward,type(model.blocks[0]).forward]
+        funcs.extend((prompt_ids,stream_workspace,context_reference,replay,ReferenceAttention.__init__,
+                      ReferenceAttention.forward,ReferenceAttention._select))
         funcs.extend((SummaryPages.__init__,SummaryPages.resident_rows,SummaryPages.reserve,
                       SummaryPages.write,SummaryPages.values,SummaryPages.live_pages,SummaryPages.attention_pages,SummaryPages.bytes,
                       SummaryPages.expected_bytes,CompressorCache.values,CompressorCache.commit_static,AttentionCache.static_features,AttentionCache.select_csa,
@@ -207,7 +233,7 @@ if SETTINGS.mode=='inference' and TARGET!='cpu_int8':
             except RuntimeError: v=None
             return [id(t),v,list(t.shape),str(t.dtype),str(t.device)]
         funcs=qualified_functions()
-        return hashlib.sha256(json.dumps({'manifest':manifest['training_sha256'],'revision':REV,'source':ORIGINAL_ATTENTION_SHA,'functions':[hashlib.sha256(marshal.dumps(inspect.unwrap(f).__code__)).hexdigest() for f in funcs], 'model_id':id(model),'tensors':[tensor_identity(t) for t in list(model.parameters())+list(model.buffers())], 'config':cfg,'attention_config':[dataclasses.asdict(b.mixer.core.config) for b in model.blocks if b.i in LAYERS], 'prompt':PROMPT,'ids':list(ids),'retokenized':tokenizer.encode(PROMPT,add_special_tokens=True),'training_mode':model.training,'tokenizer_id':id(tokenizer),'max_new':MAX_NEW_TOKENS,'context':MAX_CONTEXT,'dtype':str(dtype),'device':str(device),'hardware':acc.identity(),'run_id':RUN_ID,'source_digest':source_digest(),'model_artifacts':MODEL_ARTIFACTS,'environment':hashlib.sha256((WORK/'environment-lock.txt').read_bytes()).hexdigest(),'inference_policy':SETTINGS.inference_policy(TARGET),'stop_ids':sorted(stop_token_ids(tokenizer)),'profile_accelerator':PROFILE_ACCELERATOR,'full_context':FULL_CONTEXT_TEST,'memory_reserve':MEMORY_RESERVE_BYTES,'min_speedup':MIN_WARM_SPEEDUP,'tolerances':[PARITY_ATOL,PARITY_RTOL]},sort_keys=True,default=str).encode()).hexdigest()
+        return hashlib.sha256(json.dumps({'manifest':manifest['training_sha256'],'revision':REV,'source':ORIGINAL_ATTENTION_SHA,'functions':[hashlib.sha256(marshal.dumps(inspect.unwrap(f).__code__)).hexdigest() for f in funcs], 'model_id':id(model),'tensors':[tensor_identity(t) for t in list(model.parameters())+list(model.buffers())], 'config':cfg,'attention_config':[dataclasses.asdict(b.mixer.core.config) for b in model.blocks if b.i in LAYERS], 'prompt':PROMPT,'ids':list(ids),'retokenized':prompt_ids(tokenizer,PROMPT,model.vocab_size),'training_mode':model.training,'tokenizer_id':id(tokenizer),'max_new':MAX_NEW_TOKENS,'context':MAX_CONTEXT,'dtype':str(dtype),'device':str(device),'hardware':acc.identity(),'run_id':RUN_ID,'source_digest':source_digest(),'model_artifacts':MODEL_ARTIFACTS,'environment':hashlib.sha256((WORK/'environment-lock.txt').read_bytes()).hexdigest(),'inference_policy':SETTINGS.inference_policy(TARGET),'stop_ids':sorted(stop_token_ids(tokenizer)),'profile_accelerator':PROFILE_ACCELERATOR,'full_context':FULL_CONTEXT_TEST,'memory_reserve':MEMORY_RESERVE_BYTES,'min_speedup':MIN_WARM_SPEEDUP,'tolerances':[PARITY_ATOL,PARITY_RTOL]},sort_keys=True,default=str).encode()).hexdigest()
 
     from iq_runtime.persistence import identity,qualification_valid,stable_code_hash
     PORTABLE_KEY=identity({'schema':1,'checkpoint':manifest['training_sha256'],'source':SOURCE_DIGEST,'modules':MODULE_HASHES,'notebook':NOTEBOOK_EXECUTION_HASH,'live_code':stable_code_hash(qualified_functions()),'model':MODEL_ARTIFACTS,'config':cfg,'attention_config':[dataclasses.asdict(b.mixer.core.config) for b in model.blocks if b.i in LAYERS],'hardware':acc.identity(),'environment':hashlib.sha256((WORK/'environment-lock.txt').read_bytes()).hexdigest(),'compiler_key':COMPILER_KEY,'policy':policy,'ids':ids,'stop':sorted(stop_token_ids(tokenizer)),'max_new':MAX_NEW_TOKENS,'context':MAX_CONTEXT,'full_context':FULL_CONTEXT_TEST,'tolerances':[PARITY_ATOL,PARITY_RTOL]})
@@ -338,14 +364,27 @@ if SETTINGS.mode=='inference' and TARGET!='cpu_int8':
                     if not seed: raise RuntimeError('Empty qualification seed')
                     qlen=MAX_CONTEXT-2
                     prefix=(list(ids)+seed*((qlen+len(seed)-1)//len(seed)))[:qlen]
-                    session=make_session(MAX_CONTEXT)
+                    # Keep both dense oracles for actual generation. For a
+                    # longer synthetic capacity probe, validate the independent
+                    # streamed replay on the same checkpoint before using it.
+                    streamed=qlen>4*TILE
+                    if streamed:
+                        sample=prefix[:2*TILE+3]
+                        estimate=memory_admission(model,len(sample),dtype,LAYERS)
+                        if estimate['additional_bytes']>acc.info()[0]:
+                            raise MemoryError('Dense reference calibration does not fit')
+                        dense=reference_logits(sample)
+                        check_close('stream_vs_dense',context_reference(sample)[0],dense,top=True)
+                        del dense
+                    session=make_session(MAX_CONTEXT,stream_context=streamed)
                     try:
                         timer=Timer(); acc.reset_peak(); cached,first,_=timer.run(lambda:session.run(prefix,check_finite=False))
-                        ref=reference_logits(prefix); check_close('requested_context_prefill',cached,ref,top=True)
+                        ref=context_reference(prefix)[0] if streamed else reference_logits(prefix)
+                        check_close('requested_context_prefill',cached,ref,top=True)
                         tokens=list(prefix); times=[]
                         for i in range(2):
                             chosen=int(ref.argmax().cpu().item()); tokens.append(chosen)
-                            (ref,block_inputs,block_outputs),rm,_=timer.run(lambda:reference_with_block_inputs(tokens))
+                            (ref,block_inputs,block_outputs),rm,_=timer.run(lambda:context_reference(tokens) if streamed else reference_with_block_inputs(tokens))
                             qualify_decode_blocks(session,block_inputs,block_outputs)
                             # Collect the actual cascading final-token chain during the
                             # existing decode. No extra prefill or model replay.
@@ -366,12 +405,12 @@ if SETTINGS.mode=='inference' and TARGET!='cpu_int8':
                                 raise
                             finally:
                                 del block_inputs,block_outputs,live_inputs,live_outputs
-                            times.append({'cached_ms':cm,'reference_ms':rm,'reference_hooks':True})
+                            times.append({'cached_ms':cm,'reference_ms':rm,'reference_hooks':not streamed,'streamed_replay':streamed})
                         assert session.pos==MAX_CONTEXT
                         try: session.run([tokens[-1]])
                         except ValueError: pass
                         else: raise AssertionError('qualified context capacity guard failed')
-                        context_record={'context':MAX_CONTEXT,'trained_tokens':TRAINED_CONTEXT,'extrapolation':MAX_CONTEXT>TRAINED_CONTEXT,'prefill_tokens':qlen,'decode_steps':2,'prefill_ms':first,'timings':times,'peak_allocated_bytes':acc.peak(),'passed':True}
+                        context_record={'streamed_replay':streamed,'context':MAX_CONTEXT,'trained_tokens':TRAINED_CONTEXT,'extrapolation':MAX_CONTEXT>TRAINED_CONTEXT,'prefill_tokens':qlen,'decode_steps':2,'prefill_ms':first,'timings':times,'peak_allocated_bytes':acc.peak(),'passed':True}
                         event('requested_context.complete',**context_record)
                     finally: session.close()
                 gc.collect()
