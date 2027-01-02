@@ -135,6 +135,28 @@ class SummaryPageTests(unittest.TestCase):
                     torch.testing.assert_close(actual,values[0,expected],atol=0,rtol=0)
 
     @torch.inference_mode()
+    def test_one_hca_tile_preserves_dense_probability_rounding(self):
+        # Two-stage normalization used to flip BF16 probabilities. In the
+        # 24-layer seed-4 replay this changed the greedy token at 512.
+        rng = torch.Generator().manual_seed(2)
+        q = torch.randn(1, 128, 4, 8, generator=rng).bfloat16()
+        keys = torch.randn(1, 128, 8, generator=rng).bfloat16()
+        history = torch.randn(1, 4, 8, generator=rng).bfloat16()
+        sinks = torch.randn(4, generator=rng)
+        p = torch.arange(384, 512)
+        hca = CompressorCache(128, 8, 512, q.device, q.dtype, False, page_rows=3)
+        hca.bank.write(0, history)
+        hca.count = 4
+        selected = q[:, :, :0]
+        mask = (torch.arange(4) < (p[:, None]+1)//128)[None, :, None, :]
+        dense = fused_attention_values(q, keys, selected, history, None,
+                                       mask[..., :0], mask, sinks, 8**-.5)
+        with patch.object(SummaryPages, "values", side_effect=AssertionError("dense bank")):
+            actual = paged_attention_values(q, keys, selected, hca, p, None,
+                                            mask[..., :0], sinks, 8**-.5)
+        torch.testing.assert_close(actual, dense, atol=0, rtol=0)
+
+    @torch.inference_mode()
     def test_hca_global_softmax_and_probability_rounding(self):
         # Three real 256-row tiles, nontrivial physical layout, partial live
         # tail, all-masked HCA, large logits, and production head geometry.

@@ -153,7 +153,11 @@ compressor's rate, never from the number of currently resident pages.
 
 Prefill and decode read compressed KV and index rows directly from resident
 pages. CSA merges page candidates into a global chronological top-k (earlier
-rows win ties), retaining at most one page plus top-k vectors. HCA merges
+rows win ties), retaining at most one page plus top-k vectors. When all HCA
+rows fit one 256-row contraction tile, use the trainer's single softmax over
+local, selected, live global and sink logits. Only the value contraction
+receives zero padding. Separately summing the masses can change the BF16
+rounding and flip a close greedy choice. For larger banks HCA merges
 FP32 running maxima and exponential masses over local, selected CSA, HCA and
 sink logits. A second page traversal recomputes scores, rounds **normalized**
 probabilities to the activation dtype, and reduces values with compensated

@@ -544,9 +544,18 @@ def paged_attention_values(q, keys, selected, hca, p, local_mask, csa_mask, sink
     sc=(fp32_einsum('bqhd,bqkd->bqhk',q,selected)*scale).masked_fill(~csa_mask,-torch.inf) if selected.shape[2] else sl[...,:0]
     sink=sinks.float()[None,None,:,None].expand(q.shape[0],q.shape[1],-1,1)
     local_n,selected_n=keys.shape[1],selected.shape[2]
-    if hca is None or not hca.count:
-        # No unbounded bank: retain the original bounded CSA/local reduction.
-        probs=torch.cat((sl,sc,sink),-1).softmax(-1).to(keys.dtype)
+    # Within one contraction tile, preserve the trainer's single softmax.
+    # Separately summing local and HCA mass can flip a BF16 midpoint even
+    # with identical scores. Only multi-tile banks require a streamed sum.
+    single = hca is not None and 0 < hca.count <= SUMMARY_PAGE_ROWS
+    if hca is None or not hca.count or single:
+        if single:
+            start,page,n=next(hca.bank.attention_pages())
+            sh=hca_page_scores(q,page,start,n,p,hca.rate,scale,score_fn)
+            logits=torch.cat((sl,sc,sh,sink),-1)
+        else:
+            logits=torch.cat((sl,sc,sink),-1)
+        probs=logits.softmax(-1).to(keys.dtype)
         wl=probs[...,:local_n]
         wc=probs[...,local_n:local_n+selected_n]
     else:
@@ -564,7 +573,11 @@ def paged_attention_values(q, keys, selected, hca, p, local_mask, csa_mask, sink
     y=sum_fn(wl.clone(memory_format=torch.contiguous_format),keys)
     if selected_n:
         y=y+fp32_einsum('bqhk,bqkd->bqhd',wc,selected)
-    if hca is not None and hca.count:
+    if single:
+        wh=probs[...,local_n+selected_n:-1]
+        weights=F.pad(wh,(0,page.shape[1]-n))
+        y=y+sum_fn(weights.clone(memory_format=torch.contiguous_format),page)
+    elif hca is not None and hca.count:
         value_total=torch.zeros_like(y)
         error=torch.zeros_like(y)
         for start,page,n in hca.bank.attention_pages():
